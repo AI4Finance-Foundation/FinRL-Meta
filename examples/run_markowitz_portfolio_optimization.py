@@ -13,9 +13,13 @@ from meta.env_portfolio_allocation.env_portfolio_yahoofinance import StockPortfo
 
 def data_split(df, start, end, target_date_col="time"):
     """
-    split the dataset into training or testing using time
-    :param data: (df) pandas dataframe, start, end
-    :return: (df) pandas dataframe
+    Select observations for a training or testing period.
+
+    :param df: DataFrame with the date column and a "tic" column.
+    :param start: Inclusive start of the period.
+    :param end: Exclusive end of the period.
+    :param target_date_col: Date column to filter on. Defaults to "time".
+    :return: DataFrame sorted by date and ticker, with one index value per date.
     """
     start = pd.to_datetime(start)
     end = pd.to_datetime(end)
