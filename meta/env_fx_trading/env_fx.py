@@ -9,7 +9,6 @@ from gym.utils import seeding
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from meta.env_fx_trading.util.log_render import render_to_file
-from meta.env_fx_trading.util.plot_chart import TradingChart
 from meta.env_fx_trading.util.read_config import EnvConfig
 
 
@@ -217,7 +216,7 @@ class tgym(gym.Env):
     def _calculate_reward(self, i, done):
         _total_reward = 0
         _max_draw_down = 0
-        for tr in self.transaction_live:
+        for tr in list(self.transaction_live):
             if tr["Symbol"] == self.assets[i]:
                 _point = self.cf.symbol(self.assets[i], "point")
                 # cash discount overnight
@@ -233,6 +232,7 @@ class tgym(gym.Env):
                         p = (self._c - tr["ActionPrice"]) * _point
                         self._manage_tranaction(tr, p, self._c, status=2)
                         _total_reward += p
+                        self.current_holding[i] -= 1
                     elif self._l <= _sl_price:
                         self._manage_tranaction(tr, -tr["SL"], _sl_price)
                         _total_reward += -tr["SL"]
@@ -260,6 +260,7 @@ class tgym(gym.Env):
                         p = (tr["ActionPrice"] - self._c) * _point
                         self._manage_tranaction(tr, p, self._c, status=2)
                         _total_reward += p
+                        self.current_holding[i] -= 1
                     elif self._h >= _sl_price:
                         self._manage_tranaction(tr, -tr["SL"], _sl_price)
                         _total_reward += -tr["SL"]
@@ -279,13 +280,13 @@ class tgym(gym.Env):
                         ):
                             tr["MaxDD"] = self.current_draw_downs[i]
 
-                if _max_draw_down > self.max_draw_downs[i]:
-                    self.max_draw_downs[i] = _max_draw_down
+        if _max_draw_down < self.max_draw_downs[i]:
+            self.max_draw_downs[i] = _max_draw_down
 
         return _total_reward
 
     def _limit_order_process(self, i, _action, done):
-        for tr in self.transaction_limit_order:
+        for tr in list(self.transaction_limit_order):
             if tr["Symbol"] == self.assets[i]:
                 if tr["Type"] != _action or done:
                     self.transaction_limit_order.remove(tr)
@@ -304,7 +305,7 @@ class tgym(gym.Env):
                 elif (
                     tr["LimitStep"]
                     + self.cf.symbol(self.assets[i], "limit_order_expiration")
-                    > self.current_step
+                    <= self.current_step
                 ):
                     tr["CloseStep"] = self.current_step
                     tr["Status"] = 4
@@ -381,7 +382,7 @@ class tgym(gym.Env):
 
     def reset(self):
         # Reset the state of the environment to an initial state
-        self.seed()
+        self._seed()
 
         if self.random_start:
             self.current_step = random.choice(range(int(len(self.dt_datetime) * 0.5)))
@@ -398,7 +399,7 @@ class tgym(gym.Env):
         self.current_draw_downs = [0.0] * len(self.assets)
         self.max_draw_downs = [0.0] * len(self.assets)
         self.max_draw_down_pct = sum(self.max_draw_downs) / self.balance * 100
-        self.episode = -1
+        self.episode += 1
         self.current_holding = [0] * len(self.assets)
         self.tranaction_open_this_step = []
         self.tranaction_close_this_step = []
@@ -432,6 +433,8 @@ class tgym(gym.Env):
             if self.log_header:
                 self.log_header = False
         elif mode == "graph" and self.visualization:
+            from meta.env_fx_trading.util.plot_chart import TradingChart
+
             print("plotting...")
             p = TradingChart(self.df, self.transaction_history)
             p.plot()
