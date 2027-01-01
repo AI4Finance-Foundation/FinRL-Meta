@@ -94,12 +94,15 @@ class StockTradingEnv(gym.Env):
                     if self.hundred_each_trade:
                         sell_num_shares = sell_num_shares // 100 * 100
 
-                    sell_amount = self.state[index + 1] * sell_num_shares
-                    cost_amount = sell_amount * self.sell_cost_pct
-                    self.state[0] += sell_amount - cost_amount
-                    self.state[index + self.stock_dim + 1] -= sell_num_shares
-                    self.cost += cost_amount
-                    self.trades += 1
+                    if sell_num_shares > 0:
+                        sell_amount = self.state[index + 1] * sell_num_shares
+                        cost_amount = sell_amount * self.sell_cost_pct
+                        self.state[0] += sell_amount - cost_amount
+                        self.state[index + self.stock_dim + 1] -= sell_num_shares
+                        self.cost += cost_amount
+                        self.trades += 1
+                    else:
+                        sell_num_shares = 0
                 else:
                     sell_num_shares = 0
             else:
@@ -137,20 +140,28 @@ class StockTradingEnv(gym.Env):
 
     def _buy_stock(self, index, action):
         def _do_buy():
-            if self.state[index + 1] > 0:
+            if self.state[index + 1] > 0 and self.state[0] > 0:
                 # Buy only if the price is > 0 (no missing data in this particular date)
-                available_amount = self.state[0] // self.state[index + 1]
+                unit_cost = self.state[index + 1] * (1 + self.buy_cost_pct)
+                available_amount = int(self.state[0] // unit_cost)
 
                 # update balance
-                buy_num_shares = min(available_amount, action)
+                buy_num_shares = min(available_amount, int(action))
                 if self.hundred_each_trade:
                     buy_num_shares = buy_num_shares // 100 * 100
+
+                while buy_num_shares > 0:
+                    buy_amount = self.state[index + 1] * buy_num_shares
+                    cost_amount = buy_amount * self.buy_cost_pct
+                    if buy_amount + cost_amount <= self.state[0] + 1e-9:
+                        break
+                    buy_num_shares -= 100 if self.hundred_each_trade else 1
 
                 if buy_num_shares > 0:
                     buy_amount = self.state[index + 1] * buy_num_shares
                     cost_amount = buy_amount * self.buy_cost_pct
 
-                    self.state[0] -= buy_amount + cost_amount
+                    self.state[0] = max(0.0, self.state[0] - buy_amount - cost_amount)
 
                     self.state[index + self.stock_dim + 1] += buy_num_shares
 
@@ -337,6 +348,8 @@ class StockTradingEnv(gym.Env):
     def _initiate_state(self):
         if self.initial:
             # For Initial State
+            if self.initial_buy:
+                return self.initial_buy_()
             if len(self.df.tic.unique()) > 1:
                 # for multiple stock
                 state = (
@@ -351,9 +364,6 @@ class StockTradingEnv(gym.Env):
                         [],
                     )
                 )
-
-                if self.initial_buy:
-                    state = self.initial_buy_()
             else:
                 # for single stock
                 state = (
@@ -428,11 +438,20 @@ class StockTradingEnv(gym.Env):
 
         return state
 
+    def _get_date_col(self):
+        keys = self.data.columns if hasattr(self.data, "columns") else self.data.index
+        if "date" in keys:
+            return "date"
+        if "time" in keys:
+            return "time"
+        raise KeyError("DataFrame must contain a 'date' or 'time' column.")
+
     def _get_date(self):
+        date_col = self._get_date_col()
         if len(self.df.tic.unique()) > 1:
-            date = self.data.date.unique()[0]
+            date = self.data[date_col].unique()[0]
         else:
-            date = self.data.date
+            date = self.data[date_col]
         return date
 
     def get_portfolio_df(self):
@@ -505,12 +524,25 @@ class StockTradingEnv(gym.Env):
 
     def initial_buy_(self):
         """Initialize the state, already bought some"""
-        prices = self.data.close.values.tolist()
+        if len(self.df.tic.unique()) > 1:
+            prices = self.data.close.values.tolist()
+            tech_values = sum(
+                [self.data[tech].values.tolist() for tech in self.tech_indicator_list],
+                [],
+            )
+        else:
+            prices = [float(self.data.close)]
+            tech_values = sum(
+                [[self.data[tech]] for tech in self.tech_indicator_list],
+                [],
+            )
         # only use half of the initial amount
         market_values_each_tic = 0.5 * self.initial_amount // len(prices)
-        buy_nums_each_tic = [int(market_values_each_tic // p) for p in prices]
+        buy_nums_each_tic = [
+            int(market_values_each_tic // p) if p > 0 else 0 for p in prices
+        ]
         if self.hundred_each_trade:
-            buy_nums_each_tic = buy_nums_each_tic // 100 * 100
+            buy_nums_each_tic = [n // 100 * 100 for n in buy_nums_each_tic]
 
         buy_amount = sum(np.array(prices) * np.array(buy_nums_each_tic))
 
@@ -518,10 +550,7 @@ class StockTradingEnv(gym.Env):
             [self.initial_amount - buy_amount]
             + prices
             + buy_nums_each_tic
-            + sum(
-                [self.data[tech].values.tolist() for tech in self.tech_indicator_list],
-                [],
-            )
+            + tech_values
         )
 
         return state
