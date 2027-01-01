@@ -355,6 +355,7 @@ class MACEStockTradingEnv(gym.Env):
         self.impact_model.end_day(self.date_list[self.time])
         adjusted_prices_post = self.price_array[self.time] + self._get_perm_impact()
         end_total_asset = self._calculate_total_asset(adjusted_prices_post)
+        reward = self._calculate_reward(end_total_asset)
         self.total_asset = end_total_asset
         if terminated:
             state = np.zeros(self.state_dim, dtype=np.float32)
@@ -363,13 +364,7 @@ class MACEStockTradingEnv(gym.Env):
             state = self.get_state(
                 adjusted_prices_post, prev_adjusted_prices, end_total_asset
             )
-            # Calculate reward based on next day's total asset
-            tomorrow_adjusted_prices = (
-                self.price_array[self.time + 1] + self._get_perm_impact()
-            )
-            end_total_asset = self._calculate_total_asset(tomorrow_adjusted_prices)
 
-        reward = self._calculate_reward(end_total_asset)
         turnover = total_traded_value / self.total_asset if self.total_asset > 0 else 0
         info = {
             "turnover": turnover,
@@ -510,12 +505,20 @@ class MACEStockTradingEnv(gym.Env):
     ) -> Tuple[float, float]:
         """Executes a buy trade and returns the traded value and cost."""
         if price > 0 and buy_shares > 0:
+            symbol = self.stock_symbols[index]
+            prev_perm = self.impact_model.get_perm_state(symbol)
+            has_transient = hasattr(self.impact_model, "_transient_states")
+            prev_transient = (
+                self.impact_model._transient_states.get(symbol)
+                if has_transient
+                else None
+            )
             impact_result = self.impact_model.apply_trade(
                 buy_shares,
                 price,
                 volatility,
                 volume,
-                self.stock_symbols[index],
+                symbol,
             )
             total_cost = price * buy_shares + impact_result.cost
             if total_cost <= self.cash:
@@ -523,6 +526,13 @@ class MACEStockTradingEnv(gym.Env):
                 self.cash -= total_cost
                 self.stocks_cool_down[index] = 0
                 return total_cost, impact_result.cost
+            if hasattr(self.impact_model, "_perm_state"):
+                self.impact_model._perm_state[symbol] = prev_perm
+            if has_transient:
+                if prev_transient is None:
+                    self.impact_model._transient_states.pop(symbol, None)
+                else:
+                    self.impact_model._transient_states[symbol] = prev_transient
         return 0.0, 0.0
 
     def _calculate_total_asset(self, adjusted_prices: np.ndarray) -> float:
