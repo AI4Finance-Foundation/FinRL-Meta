@@ -218,7 +218,7 @@ def test_fast_rolling_sharpe_and_drawdown_parity(monkeypatch):
         )
 
 
-def test_align_train_test_rolling_sharpe_chronological_and_overlapping():
+def test_align_train_test_rolling_sharpe_chronological_and_overlapping(monkeypatch):
     rng = np.random.default_rng(19)
     dates = pd.date_range("2020-01-02", periods=350, freq="B")
     r_all = rng.normal(0.0002, 0.01, 350)
@@ -323,10 +323,10 @@ def test_align_train_test_rolling_sharpe_chronological_and_overlapping():
     )
     assert len(tr0) == 0 and len(trb0) == 0
     np.testing.assert_allclose(
-        te0, ref_long_r[rev_sub], rtol=1e-12, atol=1e-12, equal_nan=True
+        te0, ref_long_r[:200], rtol=1e-12, atol=1e-12, equal_nan=True
     )
     np.testing.assert_allclose(
-        teb0, ref_long_b[rev_sub], rtol=1e-12, atol=1e-12, equal_nan=True
+        teb0, ref_long_b[:200], rtol=1e-12, atol=1e-12, equal_nan=True
     )
     assert np.all(np.isfinite(te0[180:]))
 
@@ -340,16 +340,16 @@ def test_align_train_test_rolling_sharpe_chronological_and_overlapping():
     )
     assert len(te1) == 0 and len(teb1) == 0
     np.testing.assert_allclose(
-        tr1, ref_long_r[rev_sub], rtol=1e-12, atol=1e-12, equal_nan=True
+        tr1, ref_long_r[:200], rtol=1e-12, atol=1e-12, equal_nan=True
     )
     np.testing.assert_allclose(
-        trb1, ref_long_b[rev_sub], rtol=1e-12, atol=1e-12, equal_nan=True
+        trb1, ref_long_b[:200], rtol=1e-12, atol=1e-12, equal_nan=True
     )
     assert np.all(np.isfinite(tr1[180:]))
 
-    # NaT in train_dates must bypass the zero-sort fast path and preserve chronological order
+    # NaT in train_dates must bypass the zero-sort fast path and sort chronologically
     nat_long_dates = long_dates[:252].copy()
-    nat_long_dates[0] = np.datetime64("NaT")
+    nat_long_dates[5] = np.datetime64("NaT")
     tr_nat_l, te_nat_l, _, _ = BacktestReportGenerator._align_train_test_rolling_sharpe(
         nat_long_dates,
         long_r[:252],
@@ -358,16 +358,20 @@ def test_align_train_test_rolling_sharpe_chronological_and_overlapping():
         long_r[252:],
         long_b[252:],
     )
-    # NaT sorts to index 0; remaining 271 finite dates shift by 1
-    ref_nat_l = orig_rolling_sharpe(
-        pd.Series(np.concatenate(([np.nan], long_r)))
-    ).to_numpy()
+    comb_dates = np.concatenate((nat_long_dates, long_dates[252:]))
+    comb_r = np.concatenate((long_r[:252], long_r[252:]))
+    nat_order = np.argsort(comb_dates, kind="mergesort")
+    assert np.isnat(comb_dates[nat_order[-1]])
+    assert not np.array_equal(nat_order, np.arange(len(nat_order)))
+    ref_nat_l = orig_rolling_sharpe(pd.Series(comb_r[nat_order])).to_numpy()
+    nat_train_mask = nat_order < 252
     np.testing.assert_allclose(
-        tr_nat_l, ref_nat_l[1:253], rtol=1e-12, atol=1e-12, equal_nan=True
+        tr_nat_l, ref_nat_l[nat_train_mask], rtol=1e-12, atol=1e-12, equal_nan=True
     )
     np.testing.assert_allclose(
-        te_nat_l, ref_nat_l[253:], rtol=1e-12, atol=1e-12, equal_nan=True
+        te_nat_l, ref_nat_l[~nat_train_mask], rtol=1e-12, atol=1e-12, equal_nan=True
     )
+    assert not np.allclose(tr_nat_l[180:], ref_long_r[180:252], equal_nan=True)
 
     # Monkeypatched rolling_sharpe wrapping orig_rolling_sharpe (expects pd.Series)
     # and a custom monkeypatch returning a raw np.ndarray
