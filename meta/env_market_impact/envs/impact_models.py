@@ -1,8 +1,17 @@
+from __future__ import annotations
+
+import itertools
+import math
 from abc import ABC
 from abc import abstractmethod
-from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date
+from typing import Dict
+from typing import Iterator
+from typing import List
+from typing import Optional
+from typing import Sequence
+from typing import Tuple
+from typing import Union
 
 import numpy as np
 import pandas as pd
@@ -25,7 +34,132 @@ class TradeImpact:
     price_shift: float
 
 
+class _StateArrayView:
+    """Lightweight dict-compatible view backed by a contiguous float64 NumPy array.
+
+    Preserves backward compatibility for callers inspecting or rolling back
+    ``_perm_state`` and ``_transient_states`` while keeping the hot path on
+    contiguous NumPy arrays with zero duplicate storage.
+    """
+
+    __slots__ = ("_model", "_values_attr", "_active_attr", "_active_count_attr")
+
+    def __init__(
+        self,
+        model: "ImpactModel",
+        values_attr: str,
+        active_attr: str,
+        active_count_attr: str,
+    ) -> None:
+        self._model = model
+        self._values_attr = values_attr
+        self._active_attr = active_attr
+        self._active_count_attr = active_count_attr
+
+    def _values(self) -> np.ndarray:
+        return getattr(self._model, self._values_attr)
+
+    def _active(self) -> np.ndarray:
+        return getattr(self._model, self._active_attr)
+
+    def _get_active_idx(self, symbol: str) -> Optional[int]:
+        idx = self._model._symbol_to_idx.get(symbol)
+        if idx is None:
+            return None
+        if not self._active()[idx]:
+            return None
+        return idx
+
+    def __getitem__(self, symbol: str) -> float:
+        idx = self._get_active_idx(symbol)
+        if idx is None:
+            return 0.0
+        return float(self._values()[idx])
+
+    def __setitem__(self, symbol: str, value: float) -> None:
+        idx = self._model._get_or_create_slot(symbol)
+        self._values()[idx] = float(value)
+        if not self._active()[idx]:
+            self._active()[idx] = True
+            setattr(
+                self._model,
+                self._active_count_attr,
+                getattr(self._model, self._active_count_attr) + 1,
+            )
+
+    def get(self, symbol: str, default: Optional[float] = 0.0) -> Optional[float]:
+        idx = self._get_active_idx(symbol)
+        if idx is None:
+            return default
+        return float(self._values()[idx])
+
+    def pop(self, symbol: str, *args: float) -> Optional[float]:
+        if len(args) > 1:
+            raise TypeError(f"pop expected at most 2 arguments, got {1 + len(args)}")
+        idx = self._get_active_idx(symbol)
+        if idx is None:
+            if args:
+                return args[0]
+            raise KeyError(symbol)
+        val = float(self._values()[idx])
+        self._values()[idx] = 0.0
+        self._active()[idx] = False
+        setattr(
+            self._model,
+            self._active_count_attr,
+            getattr(self._model, self._active_count_attr) - 1,
+        )
+        return val
+
+    def __contains__(self, symbol: object) -> bool:
+        if not isinstance(symbol, str):
+            return False
+        return self._get_active_idx(symbol) is not None
+
+    def __len__(self) -> int:
+        return int(getattr(self._model, self._active_count_attr))
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def __iter__(self) -> Iterator[str]:
+        active = self._active()
+        idx_to_sym = self._model._idx_to_symbol
+        for idx in range(self._model._used_count):
+            if active[idx]:
+                yield idx_to_sym[idx]
+
+    def keys(self) -> List[str]:
+        return list(self)
+
+    def values(self) -> List[float]:
+        vals = self._values()
+        active = self._active()
+        n = self._model._used_count
+        if getattr(self._model, self._active_count_attr) == n:
+            return vals[:n].tolist()
+        return [float(vals[i]) for i in range(n) if active[i]]
+
+    def items(self) -> List[Tuple[str, float]]:
+        vals = self._values()
+        active = self._active()
+        idx_to_sym = self._model._idx_to_symbol
+        n = self._model._used_count
+        if getattr(self._model, self._active_count_attr) == n:
+            return [(idx_to_sym[i], float(vals[i])) for i in range(n)]
+        return [(idx_to_sym[i], float(vals[i])) for i in range(n) if active[i]]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, dict):
+            return dict(self.items()) == other
+        if isinstance(other, _StateArrayView):
+            return dict(self.items()) == dict(other.items())
+        return NotImplemented
+
+
 class ImpactModel(ABC):
+    _DEFAULT_CAPACITY = 64
+    _supports_vectorized_batch: bool = False
 
     def __init__(self, perm_half_life_days: float = 5.0):
         """
@@ -51,7 +185,259 @@ class ImpactModel(ABC):
         else:
             self.perm_decay_rate = 0.0
 
+        self._init_storage()
         self.reset()
+
+    def _init_storage(self) -> None:
+        cap = self._DEFAULT_CAPACITY
+        self._symbol_to_idx: Dict[str, int] = {}
+        self._idx_to_symbol: List[str] = []
+        self._perm_values: np.ndarray = np.zeros(cap, dtype=np.float64)
+        self._perm_active: np.ndarray = np.zeros(cap, dtype=bool)
+        self._used_count: int = 0
+        self._perm_active_count: int = 0
+        self._registered_symbols: Optional[List[str]] = None
+        self._registered_tuple: Optional[Tuple[str, ...]] = None
+        self._registered_count: int = 0
+        self._registered_dense: bool = False
+        self._reset_generation: int = 0
+        self._perm_state_view = _StateArrayView(
+            self, "_perm_values", "_perm_active", "_perm_active_count"
+        )
+
+    @property
+    def _perm_state(self) -> _StateArrayView:
+        return self._perm_state_view
+
+    @_perm_state.setter
+    def _perm_state(self, value: dict) -> None:
+        # Backward compatibility if external code assigns model._perm_state = defaultdict(float)
+        self._perm_values.fill(0.0)
+        self._perm_active.fill(False)
+        self._perm_active_count = 0
+        if isinstance(value, dict):
+            for sym, val in value.items():
+                self._perm_state_view[sym] = val
+
+    def _ensure_capacity(self, required: int) -> None:
+        cap = self._perm_values.shape[0]
+        if required <= cap:
+            return
+        new_cap = cap
+        while new_cap < required:
+            new_cap *= 2
+        self._resize_buffers(new_cap)
+
+    def _resize_buffers(self, new_cap: int) -> None:
+        new_perm = np.zeros(new_cap, dtype=np.float64)
+        new_perm[: self._used_count] = self._perm_values[: self._used_count]
+        self._perm_values = new_perm
+
+        new_active = np.zeros(new_cap, dtype=bool)
+        new_active[: self._used_count] = self._perm_active[: self._used_count]
+        self._perm_active = new_active
+
+    def _get_or_create_slot(self, symbol: str) -> int:
+        idx = self._symbol_to_idx.get(symbol)
+        if idx is not None:
+            return idx
+        idx = self._used_count
+        self._ensure_capacity(idx + 1)
+        self._symbol_to_idx[symbol] = idx
+        self._idx_to_symbol.append(symbol)
+        self._used_count = idx + 1
+        self._registered_dense = False
+        return idx
+
+    @staticmethod
+    def _indices_are_unique(idx: np.ndarray) -> bool:
+        n = idx.size
+        if n <= 1:
+            return True
+        if bool(np.all(idx[1:] > idx[:-1])):
+            return True
+        return int(np.unique(idx).size) == n
+
+    def register_symbols(self, symbols: List[str]) -> np.ndarray:
+        """Pre-register an ordered list of symbols for contiguous vector indexing.
+
+        Parameters
+        ----------
+        symbols : list[str]
+            Ordered asset symbols matching the environment's array columns.
+
+        Returns
+        -------
+        np.ndarray
+            Integer index array mapping each symbol to its slot.
+        """
+        n = len(symbols)
+        if n == 0:
+            self._registered_symbols = symbols
+            self._registered_tuple = ()
+            self._registered_count = 0
+            self._registered_dense = True
+            return np.empty(0, dtype=np.intp)
+
+        has_no_dups = len(set(symbols)) == n
+        if self._used_count == 0 and has_no_dups:
+            self._ensure_capacity(n)
+            for i, sym in enumerate(symbols):
+                self._symbol_to_idx[sym] = i
+                self._idx_to_symbol.append(sym)
+            self._used_count = n
+            self._registered_symbols = symbols
+            self._registered_tuple = tuple(symbols)
+            self._registered_count = n
+            self._registered_dense = True
+            return np.arange(n, dtype=np.intp)
+
+        indices = np.empty(n, dtype=np.intp)
+        for i, sym in enumerate(symbols):
+            idx = self._get_or_create_slot(sym)
+            indices[i] = idx
+        self._ensure_capacity(self._used_count)
+        self._registered_symbols = symbols
+        self._registered_tuple = tuple(symbols)
+        self._registered_count = n
+        self._registered_dense = bool(
+            has_no_dups
+            and np.array_equal(indices, np.arange(n, dtype=np.intp))
+            and self._used_count == n
+        )
+        return indices
+
+    def _resolve_symbol_indices(
+        self,
+        symbols: Optional[Sequence[str]],
+        symbol_indices: Optional[np.ndarray],
+        n: int,
+        create_missing: bool = True,
+    ) -> Tuple[np.ndarray, bool]:
+        if symbol_indices is not None:
+            idx = np.asarray(symbol_indices, dtype=np.intp)
+            unique = self._indices_are_unique(idx)
+            if create_missing and idx.size > 0:
+                self._ensure_capacity(int(idx.max()) + 1)
+            return idx, unique
+        if (
+            symbols is not None
+            and symbols is self._registered_symbols
+            and self._registered_dense
+            and len(symbols) == n
+        ):
+            if create_missing:
+                self._ensure_capacity(self._registered_count)
+            return np.arange(n, dtype=np.intp), True
+        if symbols is None:
+            raise ValueError("Either symbols or symbol_indices must be provided.")
+        idx = np.empty(n, dtype=np.intp)
+        if create_missing:
+            for i, sym in enumerate(symbols):
+                idx[i] = self._get_or_create_slot(sym)
+        else:
+            to_idx = self._symbol_to_idx
+            unreg_slots: Dict[str, int] = {}
+            next_virtual = -1
+            for i, sym in enumerate(symbols):
+                slot = to_idx.get(sym)
+                if slot is not None:
+                    idx[i] = slot
+                else:
+                    vslot = unreg_slots.get(sym)
+                    if vslot is None:
+                        vslot = next_virtual
+                        unreg_slots[sym] = vslot
+                        next_virtual -= 1
+                    idx[i] = vslot
+        unique = self._indices_are_unique(idx)
+        return idx, unique
+
+    def _commit_perm_shifts(
+        self,
+        idx: np.ndarray,
+        price_shifts: np.ndarray,
+        unique_indices: bool,
+    ) -> None:
+        if idx.size == 0:
+            return
+        if unique_indices:
+            self._perm_values[idx] += price_shifts
+            newly_active = ~self._perm_active[idx]
+            if newly_active.any():
+                self._perm_active[idx] = True
+                self._perm_active_count += int(newly_active.sum())
+        else:
+            np.add.at(self._perm_values, idx, price_shifts)
+            unique_slots = np.unique(idx)
+            newly_active = ~self._perm_active[unique_slots]
+            if newly_active.any():
+                self._perm_active[unique_slots] = True
+                self._perm_active_count += int(newly_active.sum())
+
+    def preview_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute batch impact costs and shifts without mutating model state."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must override preview_trades_batch with a "
+            "non-mutating implementation to support vectorized batch preview."
+        )
+
+    def apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Vectorized batch trade application returning ``(costs, price_shifts)``."""
+        n = len(trade_sizes)
+        costs = np.zeros(n, dtype=np.float64)
+        shifts = np.zeros(n, dtype=np.float64)
+        for i in range(n):
+            sym = (
+                symbols[i]
+                if symbols is not None
+                else self._idx_to_symbol[int(symbol_indices[i])]
+            )
+            res = self.apply_trade(
+                float(trade_sizes[i]),
+                float(prices[i]),
+                float(volatilities[i]),
+                float(volumes[i]),
+                sym,
+            )
+            costs[i] = res.cost
+            shifts[i] = res.price_shift
+        return costs, shifts
+
+    def try_apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbol_indices: np.ndarray,
+        cash_limit: float,
+    ) -> Tuple[bool, np.ndarray, np.ndarray]:
+        """Atomically apply batch trades if total cash outlay <= ``cash_limit``.
+
+        Returns ``(committed, costs, price_shifts)``. When ``committed`` is
+        ``False``, no internal state is mutated.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must override try_apply_trades_batch with an "
+            "atomic implementation to support vectorized cash-constrained batching."
+        )
 
     @abstractmethod
     def apply_trade(
@@ -98,21 +484,51 @@ class ImpactModel(ABC):
         -----
         This method first applies exponential decay to the permanent impact state
         (simulating market absorption of information), then records the state for
-        each symbol into the impact history dataframe for later analysis.
+        each active symbol in compact columnar/block storage for later DataFrame
+        materialization via ``get_impact_history()``.
 
         The decay follows: impact_new = impact_old * (1 - decay_rate)
         where decay_rate is computed from perm_half_life_days.
         """
-        # Apply exponential decay to permanent impact (market absorbs information)
-        if self.perm_decay_rate > 0:
-            decay_factor = 1 - self.perm_decay_rate
-            for symbol in self._perm_state:
-                self._perm_state[symbol] *= decay_factor
+        if self._perm_active_count == 0:
+            return
 
-        for symbol, impact in self._perm_state.items():
-            self._impact_records.append(
-                {"date": date_str, "symbol": symbol, "permanent_impact": impact}
+        n_used = self._used_count
+        if self.perm_decay_rate > 0:
+            decay_factor = 1.0 - self.perm_decay_rate
+            if self._perm_active_count == n_used:
+                self._perm_values[:n_used] *= decay_factor
+            else:
+                np.multiply(
+                    self._perm_values[:n_used],
+                    decay_factor,
+                    out=self._perm_values[:n_used],
+                    where=self._perm_active[:n_used],
+                )
+
+        if self._registered_dense and self._perm_active_count == self._registered_count:
+            reg_tuple = self._registered_tuple
+            if reg_tuple is None or len(reg_tuple) != self._registered_count:
+                reg_tuple = tuple(self._idx_to_symbol[: self._registered_count])
+                self._registered_tuple = reg_tuple
+            self._impact_blocks.append(
+                (
+                    date_str,
+                    None,
+                    self._perm_values[: self._registered_count].copy(),
+                    reg_tuple,
+                )
             )
+            return
+
+        if self._perm_active_count == n_used:
+            syms = self._idx_to_symbol[:n_used].copy()
+            vals = self._perm_values[:n_used].copy()
+        else:
+            active_idx = np.flatnonzero(self._perm_active[:n_used])
+            syms = [self._idx_to_symbol[int(i)] for i in active_idx]
+            vals = self._perm_values[active_idx].copy()
+        self._impact_blocks.append((date_str, syms, vals, None))
 
     def get_impact_history(self) -> pd.DataFrame:
         """
@@ -123,27 +539,98 @@ class ImpactModel(ABC):
         pd.DataFrame
             The impact history with columns ['date', 'symbol', 'permanent_impact'].
         """
-        if not self._impact_records:
+        blocks = self._impact_blocks
+        if not blocks:
             return pd.DataFrame(columns=["date", "symbol", "permanent_impact"])
-        return pd.DataFrame(self._impact_records)
+
+        first_syms = blocks[0][1]
+        first_tuple = blocks[0][3]
+        if first_syms is None and first_tuple is not None:
+            n = len(first_tuple)
+            all_same_dense = all(b[1] is None and b[3] is first_tuple for b in blocks)
+            if all_same_dense:
+                n_blocks = len(blocks)
+                dates = list(
+                    itertools.chain.from_iterable(
+                        itertools.repeat(b[0], n) for b in blocks
+                    )
+                )
+                symbols = list(first_tuple) * n_blocks
+                vals = np.concatenate([b[2] for b in blocks])
+                return pd.DataFrame(
+                    {"date": dates, "symbol": symbols, "permanent_impact": vals}
+                )
+
+        dates: List[str] = []
+        symbols_list: List[str] = []
+        vals_parts: List[np.ndarray] = []
+
+        for date_str, syms, vals, reg_tuple in blocks:
+            if syms is None and reg_tuple is not None:
+                dates.extend([date_str] * len(reg_tuple))
+                symbols_list.extend(reg_tuple)
+            else:
+                dates.extend([date_str] * len(syms))
+                symbols_list.extend(syms)
+            vals_parts.append(vals)
+
+        return pd.DataFrame(
+            {
+                "date": dates,
+                "symbol": symbols_list,
+                "permanent_impact": np.concatenate(vals_parts),
+            }
+        )
 
     def reset(self) -> None:
         """
         Reset the impact model state.
         """
-        # Track cumulative permanent price shift per symbol
-        self._perm_state = defaultdict(float)
-        self._impact_records = []
+        self._symbol_to_idx.clear()
+        self._idx_to_symbol.clear()
+        self._perm_values.fill(0.0)
+        self._perm_active.fill(False)
+        self._used_count = 0
+        self._perm_active_count = 0
+        self._registered_symbols = None
+        self._registered_tuple = None
+        self._registered_count = 0
+        self._registered_dense = False
+        self._impact_blocks: List[
+            Tuple[str, Optional[List[str]], np.ndarray, Optional[Tuple[str, ...]]]
+        ] = []
+        self._reset_generation += 1
 
     def get_perm_state(self, symbol: str) -> float:
         """Get the permanent impact state for a given symbol."""
-        return self._perm_state.get(symbol, 0.0)
+        idx = self._symbol_to_idx.get(symbol)
+        if idx is None or not self._perm_active[idx]:
+            return 0.0
+        return float(self._perm_values[idx])
 
     def get_perm_state_array(self, symbols: list) -> np.ndarray:
         """Get the permanent impact state as an array for a list of symbols."""
-        return np.array(
-            [self._perm_state.get(s, 0.0) for s in symbols], dtype=np.float32
-        )
+        n = len(symbols)
+        if (
+            symbols is self._registered_symbols
+            and self._registered_dense
+            and n == self._registered_count
+        ):
+            if self._perm_active_count == 0:
+                return np.zeros(n, dtype=np.float32)
+            return self._perm_values[:n].astype(np.float32)
+
+        out = np.zeros(n, dtype=np.float32)
+        if self._perm_active_count == 0:
+            return out
+        to_idx = self._symbol_to_idx
+        active = self._perm_active
+        vals = self._perm_values
+        for i, s in enumerate(symbols):
+            idx = to_idx.get(s)
+            if idx is not None and active[idx]:
+                out[i] = vals[idx]
+        return out
 
 
 class SqrtImpactModel(ImpactModel):
@@ -194,6 +681,8 @@ class SqrtImpactModel(ImpactModel):
         *Journal of Risk*, 3(2), 5-39. (For historical context on the original model)
     """
 
+    _supports_vectorized_batch: bool = True
+
     def __init__(
         self,
         Y: float = 0.6,
@@ -219,16 +708,133 @@ class SqrtImpactModel(ImpactModel):
         volume: float,
         symbol: str,
     ) -> TradeImpact:
-        if volume <= 0.0 or trade_size == 0.0:
+        ts = float(trade_size)
+        v = float(volume)
+        if v <= 0.0 or ts == 0.0:
             return TradeImpact(cost=0.0, price_shift=0.0)
 
-        participation = abs(trade_size) / volume
-        peak_frac = self.Y * volatility * np.sqrt(participation)
+        p = float(price)
+        vol = float(volatility)
+        abs_ts = abs(ts)
+        participation = abs_ts / v
+        peak_frac = self.Y * vol * math.sqrt(participation)
         perm_frac = self.perm_fraction * peak_frac
-        price_shift = np.sign(trade_size) * perm_frac * price
-        cost = self._k * peak_frac * abs(trade_size) * price
-        self._perm_state[symbol] += price_shift
+        price_shift = (perm_frac * p) if ts > 0.0 else (-perm_frac * p)
+        cost = (self._k * abs_ts * p) * peak_frac
+        idx = self._get_or_create_slot(symbol)
+        self._perm_values[idx] += price_shift
+        if not self._perm_active[idx]:
+            self._perm_active[idx] = True
+            self._perm_active_count += 1
         return TradeImpact(cost=cost, price_shift=price_shift)
+
+    def _compute_batch(
+        self,
+        ts: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        n = ts.shape[0]
+        if n == 0:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty.copy(), None
+
+        if volumes.min() > 0.0 and np.all(ts != 0.0):
+            abs_ts = np.abs(ts)
+            peak_frac = (self.Y * volatilities) * np.sqrt(abs_ts / volumes)
+            perm_frac = self.perm_fraction * peak_frac
+            shifts = np.sign(ts) * perm_frac * prices
+            costs = (self._k * abs_ts * prices) * peak_frac
+            return costs, shifts, None
+
+        valid = (volumes > 0.0) & (ts != 0.0)
+        costs = np.zeros(n, dtype=np.float64)
+        shifts = np.zeros(n, dtype=np.float64)
+        if not valid.any():
+            return costs, shifts, valid
+
+        ts_v = ts[valid]
+        abs_ts = np.abs(ts_v)
+        p_v = prices[valid]
+        sig_v = volatilities[valid]
+        v_v = volumes[valid]
+
+        peak_frac = (self.Y * sig_v) * np.sqrt(abs_ts / v_v)
+        perm_frac = self.perm_fraction * peak_frac
+        shifts[valid] = np.sign(ts_v) * perm_frac * p_v
+        costs[valid] = (self._k * abs_ts * p_v) * peak_frac
+        return costs, shifts, valid
+
+    def preview_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        costs, shifts, _ = self._compute_batch(ts, p, sig, v)
+        return costs, shifts
+
+    def apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        costs, shifts, valid = self._compute_batch(ts, p, sig, v)
+        if valid is None:
+            if ts.size > 0:
+                full_idx, unique = self._resolve_symbol_indices(
+                    symbols, symbol_indices, ts.shape[0]
+                )
+                self._commit_perm_shifts(full_idx, shifts, unique)
+        elif valid.any():
+            full_idx, unique = self._resolve_symbol_indices(
+                symbols, symbol_indices, ts.shape[0]
+            )
+            self._commit_perm_shifts(full_idx[valid], shifts[valid], unique)
+        return costs, shifts
+
+    def try_apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbol_indices: np.ndarray,
+        cash_limit: float,
+    ) -> Tuple[bool, np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        costs, shifts, valid = self._compute_batch(ts, p, sig, v)
+        outlay = float(np.dot(ts, p) + costs.sum())
+        if not (outlay <= cash_limit):
+            return False, costs, shifts
+        if ts.size > 0 and (valid is None or valid.any()):
+            idx = np.asarray(symbol_indices, dtype=np.intp)
+            self._ensure_capacity(int(idx.max()) + 1)
+            self._commit_perm_shifts(
+                idx if valid is None else idx[valid],
+                shifts if valid is None else shifts[valid],
+                self._indices_are_unique(idx),
+            )
+        return True, costs, shifts
 
 
 class ACImpactModel(ImpactModel):
@@ -292,6 +898,8 @@ class ACImpactModel(ImpactModel):
         equity market impact. *Risk*, 18(7), 58-62.
     """
 
+    _supports_vectorized_batch: bool = True
+
     def __init__(
         self,
         alpha: float = 1.0,
@@ -318,28 +926,154 @@ class ACImpactModel(ImpactModel):
         volume: float,
         symbol: str,
     ) -> TradeImpact:
-        if volume <= 0.0 or trade_size == 0.0:
+        ts = float(trade_size)
+        v = float(volume)
+        if v <= 0.0 or ts == 0.0:
             return TradeImpact(cost=0.0, price_shift=0.0)
 
-        participation = abs(trade_size) / volume
+        p = float(price)
+        vol = float(volatility)
+        abs_ts = abs(ts)
+        participation = abs_ts / v
 
         # 1. Permanent impact: price shift that persists
-        # Cost is triangular (average of 0 and full shift) = 0.5 * shift * shares
-        eta = self.alpha * volatility
-        price_shift = eta * (trade_size / volume) * price
-        perm_cost = 0.5 * abs(price_shift) * abs(trade_size)
+        eta = self.alpha * vol
+        price_shift = eta * (ts / v) * p
+        perm_cost = 0.5 * abs(price_shift) * abs_ts
 
         # 2. Linear temporary impact: spread/execution cost (fixed per share)
-        spread_cost = self.epsilon * abs(trade_size) * price
+        notional = abs_ts * p
+        spread_cost = self.epsilon * notional
 
         # 3. Quadratic temporary impact: depth depletion (grows with participation)
-        gamma = self.beta * volatility
-        depth_cost = gamma * participation * abs(trade_size) * price
+        gamma = self.beta * vol
+        depth_cost = gamma * participation * notional
 
         total_cost = perm_cost + spread_cost + depth_cost
-        self._perm_state[symbol] += price_shift
+        idx = self._get_or_create_slot(symbol)
+        self._perm_values[idx] += price_shift
+        if not self._perm_active[idx]:
+            self._perm_active[idx] = True
+            self._perm_active_count += 1
 
         return TradeImpact(cost=total_cost, price_shift=price_shift)
+
+    def _compute_batch(
+        self,
+        ts: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        n = ts.shape[0]
+        if n == 0:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty.copy(), None
+
+        if volumes.min() > 0.0 and np.all(ts != 0.0):
+            abs_ts = np.abs(ts)
+            participation = abs_ts / volumes
+            notional = abs_ts * prices
+            shifts = np.sign(ts) * (
+                (self.alpha * volatilities) * participation * prices
+            )
+            perm_cost = 0.5 * np.abs(shifts) * abs_ts
+            spread_cost = self.epsilon * notional
+            depth_cost = (self.beta * volatilities) * participation * notional
+            costs = perm_cost + spread_cost + depth_cost
+            return costs, shifts, None
+
+        valid = (volumes > 0.0) & (ts != 0.0)
+        costs = np.zeros(n, dtype=np.float64)
+        shifts = np.zeros(n, dtype=np.float64)
+        if not valid.any():
+            return costs, shifts, valid
+
+        ts_v = ts[valid]
+        abs_ts = np.abs(ts_v)
+        p_v = prices[valid]
+        sig_v = volatilities[valid]
+        v_v = volumes[valid]
+
+        participation = abs_ts / v_v
+        notional = abs_ts * p_v
+        s_v = np.sign(ts_v) * ((self.alpha * sig_v) * participation * p_v)
+        shifts[valid] = s_v
+        perm_cost = 0.5 * np.abs(s_v) * abs_ts
+        spread_cost = self.epsilon * notional
+        depth_cost = (self.beta * sig_v) * participation * notional
+        costs[valid] = perm_cost + spread_cost + depth_cost
+        return costs, shifts, valid
+
+    def preview_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        costs, shifts, _ = self._compute_batch(ts, p, sig, v)
+        return costs, shifts
+
+    def apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        costs, shifts, valid = self._compute_batch(ts, p, sig, v)
+        if valid is None:
+            if ts.size > 0:
+                full_idx, unique = self._resolve_symbol_indices(
+                    symbols, symbol_indices, ts.shape[0]
+                )
+                self._commit_perm_shifts(full_idx, shifts, unique)
+        elif valid.any():
+            full_idx, unique = self._resolve_symbol_indices(
+                symbols, symbol_indices, ts.shape[0]
+            )
+            self._commit_perm_shifts(full_idx[valid], shifts[valid], unique)
+        return costs, shifts
+
+    def try_apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbol_indices: np.ndarray,
+        cash_limit: float,
+    ) -> Tuple[bool, np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        costs, shifts, valid = self._compute_batch(ts, p, sig, v)
+        outlay = float(np.dot(ts, p) + costs.sum())
+        if not (outlay <= cash_limit):
+            return False, costs, shifts
+        if ts.size > 0 and (valid is None or valid.any()):
+            idx = np.asarray(symbol_indices, dtype=np.intp)
+            self._ensure_capacity(int(idx.max()) + 1)
+            self._commit_perm_shifts(
+                idx if valid is None else idx[valid],
+                shifts if valid is None else shifts[valid],
+                self._indices_are_unique(idx),
+            )
+        return True, costs, shifts
 
 
 class OWImpactModel(ImpactModel):
@@ -394,6 +1128,8 @@ class OWImpactModel(ImpactModel):
         Algorithms for Order Execution. Handbook on Systemic Risk, pp. 579–599.
     """
 
+    _supports_vectorized_batch: bool = True
+
     def __init__(
         self,
         Y: float = 0.6,
@@ -401,14 +1137,59 @@ class OWImpactModel(ImpactModel):
         half_life_days: float = 0.08,
         perm_half_life_days: float = 5.0,
     ):
-        super().__init__(perm_half_life_days=perm_half_life_days)
         self.Y = Y
         self.perm_fraction = perm_fraction
         self.half_life_days = half_life_days
         # Decay rate: κ such that exp(-κ) = 0.5 after half_life_days
         self.kappa = np.log(2) / half_life_days if half_life_days > 0 else np.inf
-        # Transient state per symbol: accumulated impact that decays over time
-        self._transient_states = defaultdict(float)
+        self._cached_kappa: float = float(self.kappa)
+        self._transient_decay: float = (
+            0.0 if math.isinf(self._cached_kappa) else math.exp(-self._cached_kappa)
+        )
+        super().__init__(perm_half_life_days=perm_half_life_days)
+
+    def _init_storage(self) -> None:
+        super()._init_storage()
+        cap = self._DEFAULT_CAPACITY
+        self._transient_values: np.ndarray = np.zeros(cap, dtype=np.float64)
+        self._transient_active: np.ndarray = np.zeros(cap, dtype=bool)
+        self._transient_active_count: int = 0
+        self._transient_state_view = _StateArrayView(
+            self,
+            "_transient_values",
+            "_transient_active",
+            "_transient_active_count",
+        )
+
+    @property
+    def _transient_states(self) -> _StateArrayView:
+        return self._transient_state_view
+
+    @_transient_states.setter
+    def _transient_states(self, value: dict) -> None:
+        self._transient_values.fill(0.0)
+        self._transient_active.fill(False)
+        self._transient_active_count = 0
+        if isinstance(value, dict):
+            for sym, val in value.items():
+                self._transient_state_view[sym] = val
+
+    def _resize_buffers(self, new_cap: int) -> None:
+        super()._resize_buffers(new_cap)
+        new_trans = np.zeros(new_cap, dtype=np.float64)
+        new_trans[: self._used_count] = self._transient_values[: self._used_count]
+        self._transient_values = new_trans
+
+        new_tactive = np.zeros(new_cap, dtype=bool)
+        new_tactive[: self._used_count] = self._transient_active[: self._used_count]
+        self._transient_active = new_tactive
+
+    def _get_transient_decay(self) -> float:
+        kappa = float(self.kappa)
+        if kappa != self._cached_kappa:
+            self._cached_kappa = kappa
+            self._transient_decay = 0.0 if math.isinf(kappa) else math.exp(-kappa)
+        return self._transient_decay
 
     def __str__(self):
         return "Obizhaeva-Wang Impact Model"
@@ -419,7 +1200,9 @@ class OWImpactModel(ImpactModel):
     def reset(self) -> None:
         """Reset both permanent and transient state."""
         super().reset()
-        self._transient_states = defaultdict(float)
+        self._transient_values.fill(0.0)
+        self._transient_active.fill(False)
+        self._transient_active_count = 0
 
     def apply_trade(
         self,
@@ -435,39 +1218,268 @@ class OWImpactModel(ImpactModel):
         The transient state decays by exp(-κ) per time step (assumed to be 1 day).
         If trading intraday, adjust half_life_days accordingly.
         """
-        if volume <= 0.0 or trade_size == 0.0:
+        ts = float(trade_size)
+        v = float(volume)
+        if v <= 0.0 or ts == 0.0:
             return TradeImpact(cost=0.0, price_shift=0.0)
 
-        participation = abs(trade_size) / volume
+        p = float(price)
+        vol = float(volatility)
+        abs_ts = abs(ts)
+        participation = abs_ts / v
 
         # Instantaneous impact fraction: I(x) = Y * σ * sqrt(participation)
-        instant_impact_frac = self.Y * volatility * np.sqrt(participation)
+        instant_impact_frac = self.Y * vol * math.sqrt(participation)
 
         # 1. Permanent impact (persists forever)
         perm_frac = self.perm_fraction * instant_impact_frac
-        price_shift = np.sign(trade_size) * perm_frac * price
-        # Cost: integral of linear price path → triangular area = 0.5 * shift * shares
-        perm_cost = 0.5 * abs(price_shift) * abs(trade_size)
+        price_shift = (perm_frac * p) if ts > 0.0 else (-perm_frac * p)
+        perm_cost = 0.5 * abs(price_shift) * abs_ts
 
         # 2. Temporary impact (immediate, non-persistent)
-        temp_frac = (1 - self.perm_fraction) * instant_impact_frac
-        temp_cost = temp_frac * abs(trade_size) * price
+        notional = abs_ts * p
+        temp_frac = (1.0 - self.perm_fraction) * instant_impact_frac
+        temp_cost = temp_frac * notional
 
         # 3. Transient impact from past trades (decayed)
-        # Decay previous transient state by one time step
-        prev_transient = self._transient_states[symbol] * np.exp(-self.kappa)
-        # Transient cost: trading into depleted book costs more
-        # The transient state represents "residual impact fraction" from past trades
-        trans_cost = prev_transient * abs(trade_size) * price
+        decay = self._get_transient_decay()
+        idx = self._get_or_create_slot(symbol)
+        prev_transient = self._transient_values[idx] * decay
+        trans_cost = prev_transient * notional
 
-        # Update transient state: add this trade's instantaneous impact
-        self._transient_states[symbol] = prev_transient + instant_impact_frac
+        self._transient_values[idx] = prev_transient + instant_impact_frac
+        if not self._transient_active[idx]:
+            self._transient_active[idx] = True
+            self._transient_active_count += 1
 
         # Total cost
         total_cost = perm_cost + temp_cost + trans_cost
-        self._perm_state[symbol] += price_shift
+        self._perm_values[idx] += price_shift
+        if not self._perm_active[idx]:
+            self._perm_active[idx] = True
+            self._perm_active_count += 1
 
         return TradeImpact(cost=total_cost, price_shift=price_shift)
+
+    def _compute_batch(
+        self,
+        ts: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        idx: Optional[np.ndarray],
+        unique: bool = True,
+        ensure_capacity: bool = True,
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+        n = ts.shape[0]
+        if n == 0:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty.copy(), None, None
+
+        if volumes.min() > 0.0 and np.all(ts != 0.0):
+            abs_ts = np.abs(ts)
+            instant_impact_frac = (self.Y * volatilities) * np.sqrt(abs_ts / volumes)
+            perm_frac = self.perm_fraction * instant_impact_frac
+            shifts = np.sign(ts) * perm_frac * prices
+
+            notional = abs_ts * prices
+            perm_cost = 0.5 * np.abs(shifts) * abs_ts
+            temp_cost = ((1.0 - self.perm_fraction) * instant_impact_frac) * notional
+
+            if idx is not None:
+                if ensure_capacity and idx.size > 0:
+                    self._ensure_capacity(int(idx.max()) + 1)
+                decay = self._get_transient_decay()
+                if unique:
+                    if ensure_capacity:
+                        prev_transient = self._transient_values[idx] * decay
+                    else:
+                        prev_transient = np.where(
+                            idx >= 0,
+                            self._transient_values[np.maximum(idx, 0)] * decay,
+                            0.0,
+                        )
+                    trans_cost = prev_transient * notional
+                    next_transient = prev_transient + instant_impact_frac
+                    costs = perm_cost + temp_cost + trans_cost
+                else:
+                    costs = perm_cost + temp_cost
+                    next_transient = np.empty(n, dtype=np.float64)
+                    t_vals = self._transient_values
+                    sim_tr: Dict[int, float] = {}
+                    for k in range(n):
+                        slot = int(idx[k])
+                        if slot in sim_tr:
+                            prev_t = sim_tr[slot] * decay
+                        else:
+                            prev_t = 0.0 if slot < 0 else float(t_vals[slot]) * decay
+                        costs[k] += prev_t * notional[k]
+                        next_t = prev_t + float(instant_impact_frac[k])
+                        sim_tr[slot] = next_t
+                        next_transient[k] = next_t
+            else:
+                costs = perm_cost + temp_cost
+                next_transient = None
+            return costs, shifts, None, next_transient
+
+        valid = (volumes > 0.0) & (ts != 0.0)
+        costs = np.zeros(n, dtype=np.float64)
+        shifts = np.zeros(n, dtype=np.float64)
+        if not valid.any():
+            return costs, shifts, valid, None
+
+        ts_v = ts[valid]
+        abs_ts = np.abs(ts_v)
+        p_v = prices[valid]
+        sig_v = volatilities[valid]
+        v_v = volumes[valid]
+
+        instant_impact_frac = (self.Y * sig_v) * np.sqrt(abs_ts / v_v)
+        perm_frac = self.perm_fraction * instant_impact_frac
+        shifts[valid] = np.sign(ts_v) * perm_frac * p_v
+
+        notional = abs_ts * p_v
+        perm_cost = 0.5 * np.abs(shifts[valid]) * abs_ts
+        temp_cost = ((1.0 - self.perm_fraction) * instant_impact_frac) * notional
+        costs[valid] = perm_cost + temp_cost
+
+        next_transient: Optional[np.ndarray] = None
+        if idx is not None:
+            if ensure_capacity and idx.size > 0:
+                self._ensure_capacity(int(idx.max()) + 1)
+            decay = self._get_transient_decay()
+            if unique:
+                if ensure_capacity:
+                    prev_transient = self._transient_values[idx[valid]] * decay
+                else:
+                    idx_v = idx[valid]
+                    prev_transient = np.where(
+                        idx_v >= 0,
+                        self._transient_values[np.maximum(idx_v, 0)] * decay,
+                        0.0,
+                    )
+                trans_cost = prev_transient * notional
+                next_transient = prev_transient + instant_impact_frac
+                costs[valid] += trans_cost
+            else:
+                next_transient = np.empty(ts_v.shape[0], dtype=np.float64)
+                t_vals = self._transient_values
+                sim_tr = {}
+                valid_positions = np.flatnonzero(valid)
+                for j, k in enumerate(valid_positions):
+                    slot = int(idx[k])
+                    if slot in sim_tr:
+                        prev_t = sim_tr[slot] * decay
+                    else:
+                        prev_t = 0.0 if slot < 0 else float(t_vals[slot]) * decay
+                    costs[k] += prev_t * notional[j]
+                    next_t = prev_t + float(instant_impact_frac[j])
+                    sim_tr[slot] = next_t
+                    next_transient[j] = next_t
+        return costs, shifts, valid, next_transient
+
+    def _commit_ow_batch(
+        self,
+        idx: np.ndarray,
+        shifts: np.ndarray,
+        next_transient: Optional[np.ndarray],
+        valid: Optional[np.ndarray],
+        unique: bool,
+    ) -> None:
+        if idx.size == 0:
+            return
+        if valid is None:
+            v_idx = idx
+            v_shifts = shifts
+        else:
+            if not valid.any():
+                return
+            v_idx = idx[valid]
+            v_shifts = shifts[valid]
+        self._commit_perm_shifts(v_idx, v_shifts, unique)
+        if next_transient is not None:
+            if unique:
+                self._transient_values[v_idx] = next_transient
+                newly_t = ~self._transient_active[v_idx]
+                if newly_t.any():
+                    self._transient_active[v_idx] = True
+                    self._transient_active_count += int(newly_t.sum())
+            else:
+                for k, slot in enumerate(v_idx):
+                    s_int = int(slot)
+                    self._transient_values[s_int] = next_transient[k]
+                    if not self._transient_active[s_int]:
+                        self._transient_active[s_int] = True
+                        self._transient_active_count += 1
+
+    def preview_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        idx, unique = self._resolve_symbol_indices(
+            symbols, symbol_indices, ts.shape[0], create_missing=False
+        )
+        costs, shifts, _, _ = self._compute_batch(
+            ts, p, sig, v, idx, unique=unique, ensure_capacity=False
+        )
+        return costs, shifts
+
+    def apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        full_idx, unique = self._resolve_symbol_indices(
+            symbols, symbol_indices, ts.shape[0], create_missing=True
+        )
+        costs, shifts, valid, next_transient = self._compute_batch(
+            ts, p, sig, v, full_idx, unique=unique, ensure_capacity=True
+        )
+        if valid is None or valid.any():
+            self._commit_ow_batch(full_idx, shifts, next_transient, valid, unique)
+        return costs, shifts
+
+    def try_apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbol_indices: np.ndarray,
+        cash_limit: float,
+    ) -> Tuple[bool, np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        idx = np.asarray(symbol_indices, dtype=np.intp)
+        unique = self._indices_are_unique(idx)
+        costs, shifts, valid, next_transient = self._compute_batch(
+            ts, p, sig, v, idx, unique=unique, ensure_capacity=True
+        )
+        outlay = float(np.dot(ts, p) + costs.sum())
+        if not (outlay <= cash_limit):
+            return False, costs, shifts
+        if valid is None or valid.any():
+            self._commit_ow_batch(idx, shifts, next_transient, valid, unique)
+        return True, costs, shifts
 
 
 class BaselineImpactModel(ImpactModel):
@@ -478,6 +1490,8 @@ class BaselineImpactModel(ImpactModel):
     sophisticated models like Almgren-Chriss. It assumes a fixed transaction
     cost of 0.10% of the trade's notional value and no permanent impact.
     """
+
+    _supports_vectorized_batch: bool = True
 
     def __init__(self, basis_points=10, perm_half_life_days: float = 5.0):
         super().__init__(perm_half_life_days=perm_half_life_days)
@@ -514,9 +1528,61 @@ class BaselineImpactModel(ImpactModel):
             cost : notional cost of the trade (10 bps of total value)
             price_shift : permanent mid-price shift (always 0 for this model)
         """
-        cost = self.fee_rate * abs(trade_size) * price
+        cost = self.fee_rate * abs(float(trade_size)) * float(price)
 
         # No permanent impact in the baseline model
         price_shift = 0.0
 
         return TradeImpact(cost=cost, price_shift=price_shift)
+
+    def _compute_batch(
+        self,
+        ts: np.ndarray,
+        prices: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        costs = (self.fee_rate * np.abs(ts)) * prices
+        shifts = np.zeros_like(costs)
+        return costs, shifts
+
+    def preview_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        return self._compute_batch(ts, p)
+
+    def apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbols: Optional[Sequence[str]] = None,
+        symbol_indices: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        return self._compute_batch(ts, p)
+
+    def try_apply_trades_batch(
+        self,
+        trade_sizes: np.ndarray,
+        prices: np.ndarray,
+        volatilities: np.ndarray,
+        volumes: np.ndarray,
+        symbol_indices: np.ndarray,
+        cash_limit: float,
+    ) -> Tuple[bool, np.ndarray, np.ndarray]:
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        costs, shifts = self._compute_batch(ts, p)
+        outlay = float(np.dot(ts, p) + costs.sum())
+        if not (outlay <= cash_limit):
+            return False, costs, shifts
+        return True, costs, shifts
