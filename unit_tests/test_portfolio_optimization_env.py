@@ -499,3 +499,63 @@ def test_missing_time_or_ticker_keys_rejected(tmp_path, monkeypatch):
     df_nan_tic.loc[0, "tic"] = np.nan
     with pytest.raises(ValueError, match="ticker column"):
         poe_cls(df=df_nan_tic, initial_amount=1e6, time_window=2, cwd=str(tmp_path))
+
+
+def test_writable_state_copy_for_time_window_one_and_single_feature_ticker(
+    tmp_path, monkeypatch
+):
+    poe_cls = _import_poe(monkeypatch)
+
+    # 1. Default time_window=1: trailing axis length 1 makes transpose appear
+    #    C-contiguous, so state must still be a writable C-order copy.
+    df = _make_panel_df(T=6, N=3, F=3, seed=51)
+    env = poe_cls(
+        df=df,
+        initial_amount=1e6,
+        time_window=1,
+        new_gym_api=True,
+        cwd=str(tmp_path),
+    )
+    state0, _ = env.reset()
+    baseline0 = state0.copy()
+    assert state0.shape == (3, 3, 1)
+    assert state0.flags["C_CONTIGUOUS"]
+    assert state0.flags.writeable
+    state0[:] = 0.0
+
+    w = np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float32)
+    state1, reward, done, _, _ = env.step(w)
+    assert not done
+    assert np.isfinite(reward)
+    assert state1.flags["C_CONTIGUOUS"]
+    assert state1.flags.writeable
+    baseline1 = state1.copy()
+    state1[:] = -123.0
+
+    # Mutating returned states must not corrupt subsequent reset()/step() calls
+    state0_again, _ = env.reset()
+    np.testing.assert_array_equal(state0_again, baseline0)
+    state1_again, _, _, _, _ = env.step(w)
+    np.testing.assert_array_equal(state1_again, baseline1)
+
+    # 2. F=1, N=1 with time_window > 1 also appears C-contiguous on transpose
+    df_11 = _make_panel_df(T=6, N=1, F=1, seed=52)
+    env_11 = poe_cls(
+        df=df_11,
+        initial_amount=1e6,
+        features=["close"],
+        time_window=3,
+        cwd=str(tmp_path),
+    )
+    s11 = env_11.reset()
+    baseline11 = s11.copy()
+    assert s11.shape == (1, 1, 3)
+    assert s11.flags["C_CONTIGUOUS"]
+    assert s11.flags.writeable
+    s11[:] = 999.0
+
+    np.testing.assert_array_equal(env_11.reset(), baseline11)
+    s11_next, _, _, _ = env_11.step(np.array([0.5, 0.5], dtype=np.float32))
+    assert s11_next.flags.writeable
+    s11_next[:] = -999.0
+    np.testing.assert_array_equal(env_11.reset(), baseline11)

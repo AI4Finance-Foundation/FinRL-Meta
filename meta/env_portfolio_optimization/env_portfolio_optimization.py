@@ -615,10 +615,12 @@ class PortfolioOptimizationEnv(gym.Env):
         ]
 
         if self._is_rectangular:
-            # O(1) price variation slice and O(F * N * W) contiguous panel transpose
+            # O(1) price variation slice and O(F * N * W) contiguous panel copy
             self._price_variation = self._price_variation_matrix[time_index].copy()
-            state = np.ascontiguousarray(
-                self._panel_tfn[start_index : time_index + 1].transpose(1, 2, 0)
+            state = np.array(
+                self._panel_tfn[start_index : time_index + 1].transpose(1, 2, 0),
+                order="C",
+                copy=True,
             )
         else:
             self._price_variation = self._pv_by_time_idx[time_index].copy()
