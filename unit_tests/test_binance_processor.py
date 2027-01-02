@@ -9,6 +9,8 @@ import pandas as pd
 import pytest
 
 from meta.data_processors.binance import Binance
+from meta.data_processors.binance import _local_datetimes_to_utc_ns
+from meta.data_processors.binance import _utc_ns_to_local_datetime_index
 
 
 def _make_klines(start_ms: int, count: int, step_ms: int = 60_000):
@@ -159,8 +161,9 @@ def test_download_clean_and_add_technical_indicator_offline(tmp_path):
         "adjusted_close",
         "volume",
     ]
-    # BTC: 60 -> 59 after iloc[:-1]; ETH: reversed 60 + 1 duplicate at tail -> 60 after iloc[:-1] & dedup
-    assert len(df) == 59 + 60
+    # BTC: 60 -> 59 after iloc[:-1]; ETH: single-page reversed 60 + dup -> sorted first,
+    # then iloc[:-1] drops chronologically latest bar (59) -> 59 + 59 == 118 unique rows
+    assert len(df) == 59 + 59
     assert not df.duplicated(subset=["time", "tic"]).any()
 
     # Vectorized technical indicators without cross-ticker contamination
@@ -375,3 +378,276 @@ def test_combine_raw_unsorted_ticks_and_download_without_content_length(
         paths = b.download_n_unzip_file("data/", "sample.zip")
     assert len(paths) == 1
     assert paths[0].endswith("sample.csv")
+
+
+def test_utc_ns_to_local_datetime_index_dst_spanning_range(monkeypatch):
+    import os
+    import time
+
+    # Endpoints are both winter (Jan 1 and Dec 31 -> same standard offset),
+    # while July 1 is summer DST (+1h in America/New_York and Europe/London).
+    ts_ns = np.array(
+        [
+            pd.Timestamp("2021-01-01 12:00:00", tz="UTC").value,
+            pd.Timestamp("2021-07-01 12:00:00", tz="UTC").value,
+            pd.Timestamp("2021-12-31 12:00:00", tz="UTC").value,
+        ],
+        dtype=np.int64,
+    )
+
+    for tz_name, expected_hours in (
+        ("America/New_York", [7, 8, 7]),
+        ("Europe/London", [12, 13, 12]),
+        ("UTC", [12, 12, 12]),
+    ):
+        di = _utc_ns_to_local_datetime_index(ts_ns, tz=tz_name)
+        assert [ts.hour for ts in di] == expected_hours
+
+    # Verify via TZ env var (America/New_York) for both UTC->local and local->UTC roundtrip
+    old_tz = os.environ.get("TZ")
+    try:
+        monkeypatch.setenv("TZ", "America/New_York")
+        if hasattr(time, "tzset"):
+            time.tzset()
+        di_ny = _utc_ns_to_local_datetime_index(ts_ns)
+        assert [ts.hour for ts in di_ny] == [7, 8, 7]
+        rt_ns = _local_datetimes_to_utc_ns(di_ny)
+        np.testing.assert_array_equal(rt_ns, ts_ns)
+    finally:
+        if old_tz is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", old_tz)
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+def test_download_data_deduplicates_already_sorted_duplicate_rows(tmp_path):
+    b = Binance("binance", "2021-01-01", "2021-01-02", "1m")
+    start_ms = int(b.stringify_dates(dt.datetime.strptime("2021-01-01", "%Y-%m-%d")))
+    # Already sorted timestamps with an adjacent duplicate at t0 (different close: 100.5 vs 105.0)
+    rows = _make_klines(start_ms, 4, 60_000)
+    dup_row = list(rows[0])
+    dup_row[4] = "105.0"
+    rows_with_dup = [rows[0], dup_row, rows[1], rows[2], rows[3]]
+
+    def fake_get(url, params=None):
+        resp = MagicMock()
+        resp.json.return_value = (
+            rows_with_dup if int(params["startTime"]) == start_ms else []
+        )
+        return resp
+
+    save_csv = str(tmp_path / "sorted_dup.csv")
+    with patch("meta.data_processors.binance.requests.get", side_effect=fake_get):
+        b.download_data(["BTCUSDT"], save_path=save_csv)
+
+    # 5 rows -> iloc[:-1] leaves 4 rows (t0, t0, t1, t2) -> dedup keeping last leaves 3 unique bars (t0@105.0, t1, t2)
+    assert len(b.dataframe) == 3
+    assert not b.dataframe.duplicated(subset=["time", "tic"]).any()
+    assert b.dataframe["close"].iloc[0] == pytest.approx(105.0)
+
+
+def test_single_page_unsorted_duplicate_klines_sorted_and_deduped():
+    b = Binance("binance", "2021-01-01", "2021-01-01", "1m")
+    start_ms = 1609459200000
+    b.start_time = str(start_ms)
+    b.end_time = str(start_ms + 4 * 60_000)
+    b.interval = "1m"
+    b.limit = 1000
+
+    # Single page returned unsorted with a duplicate timestamp
+    k0 = _make_klines(start_ms, 1)[0]
+    k1 = _make_klines(start_ms + 60_000, 1)[0]
+    k1_dup = _make_klines(start_ms + 60_000, 1)[0]
+    k1_dup[4] = "222.0"
+    k2 = _make_klines(start_ms + 2 * 60_000, 1)[0]
+    single_page = [k2, k0, k1, k1_dup]
+
+    resp = MagicMock()
+    resp.json.return_value = single_page
+    with patch("meta.data_processors.binance.requests.get", return_value=resp):
+        ts_ns, vals = b._fetch_symbol_arrays_utc("BTCUSDT", deduplicate=True)
+        df = b.dataframe_with_limit("BTCUSDT")
+
+    assert len(df) == 3
+    assert df["time"].is_monotonic_increasing
+    assert df["time"].is_unique
+    assert vals[1, 3] == pytest.approx(222.0)
+    # Last bar chronologically must be k2 (start + 2m), not arbitrary raw last row
+    assert ts_ns[-1] == (start_ms + 2 * 60_000) * 1_000_000
+
+
+def test_klines_to_arrays_invalid_timestamps_filter_ohlcv_synchronously():
+    valid_ms = 1609459200000
+    mixed = [
+        [valid_ms, "100.0", "101.0", "99.0", "100.5", "10.0"],
+        ["bad_ts", "200.0", "201.0", "199.0", "200.5", "20.0"],
+        [valid_ms + 60_000, "110.0", "111.0", "109.0", "110.5", "30.0"],
+    ]
+    parsed = Binance._klines_to_arrays(mixed)
+    assert parsed is not None
+    ts_ns, vals = parsed
+    assert ts_ns.shape == (2,)
+    assert vals.shape == (2, 6)
+    np.testing.assert_allclose(vals[:, 3], [100.5, 110.5])
+    np.testing.assert_allclose(vals[:, 5], [10.0, 30.0])
+
+    all_bad = [["bad_ts", "100.0", "101.0", "99.0", "100.5", "10.0"]]
+    assert Binance._klines_to_arrays(all_bad) is None
+
+
+def test_get_binance_bars_local_time_and_override_pagination_no_double_offset(
+    monkeypatch,
+):
+    import os
+    import time
+
+    b = Binance("binance", "2021-01-01", "2021-01-01", "1m")
+    start_ms = 1609459200000  # 2021-01-01 00:00:00 UTC
+    b.start_time = str(start_ms)
+    b.end_time = str(start_ms + 4 * 60_000)
+    b.interval = "1m"
+    b.limit = 3
+
+    page1 = _make_klines(start_ms, 3, 60_000)
+    page2 = _make_klines(start_ms + 3 * 60_000, 2, 60_000)
+
+    def fake_get(url, params=None):
+        resp = MagicMock()
+        st = int(params["startTime"])
+        resp.json.return_value = page1 if st == start_ms else page2
+        return resp
+
+    old_tz = os.environ.get("TZ")
+    try:
+        monkeypatch.setenv("TZ", "America/New_York")
+        if hasattr(time, "tzset"):
+            time.tzset()
+        with patch("meta.data_processors.binance.requests.get", side_effect=fake_get):
+            bars = b.get_binance_bars(str(start_ms), "BTCUSDT")
+            assert bars is not None
+            # 2021-01-01 00:00:00 UTC in America/New_York (EST) is 2020-12-31 19:00:00
+            assert bars["datetime"].iloc[0] == pd.Timestamp("2020-12-31 19:00:00")
+
+            # Force override fallback path in _fetch_symbol_arrays_utc
+            ts_ns, _ = b._fetch_symbol_arrays_utc("BTCUSDT", deduplicate=True)
+            np.testing.assert_array_equal(
+                ts_ns,
+                np.array([start_ms + i * 60_000 for i in range(5)], dtype=np.int64)
+                * 1_000_000,
+            )
+    finally:
+        if old_tz is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", old_tz)
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+def test_combine_raw_empty_tminus1_preserves_day1(tmp_path):
+    day1_ms = int(pd.Timestamp("2021-01-02 00:00:00").value // 1_000_000)
+    csv_empty_tminus1 = tmp_path / "day0_empty.csv"
+    csv_empty_tminus1.write_text("", encoding="utf-8")
+
+    csv_day1 = tmp_path / "day1.csv"
+    pd.DataFrame(
+        {
+            "id": [1, 2],
+            "Price": [30000.0, 30100.0],
+            "volume": [1.0, 2.0],
+            "f": [1, 2],
+            "l": [1, 2],
+            "time": [day1_ms + 1_000, day1_ms + 3_000],
+            "m": [False, False],
+            "b": [True, True],
+        }
+    ).to_csv(csv_day1, header=False, index=False)
+
+    b = Binance("binance", "2021-01-02", "2021-01-02", "1s")
+    combined = b.combine_raw({"BTCUSDT": [str(csv_empty_tminus1), str(csv_day1)]})
+    assert len(combined) == 86_400
+    assert combined.iloc[0]["volume"] == pytest.approx(0.0)
+    assert combined.iloc[1]["open"] == pytest.approx(30000.0)
+    assert combined.iloc[3]["close"] == pytest.approx(30100.0)
+    assert combined.iloc[-1]["close"] == pytest.approx(30100.0)
+
+
+def test_add_technical_indicator_none_guard_and_unsorted_input_parity():
+    b_none = Binance("binance", "2021-01-01", "2021-01-02", "1m")
+    b_none.dataframe = None
+    assert b_none.add_technical_indicator(["rsi_6"]) is None
+
+    # Unsorted input vs pre-sorted input must produce identical technical indicators
+    ts_list = [f"2021-01-01 00:{i:02d}:00" for i in range(30)]
+    closes = [100.0 + (i % 7) * 1.5 - (i % 3) * 0.8 for i in range(30)]
+    df_sorted = pd.DataFrame(
+        {
+            "tic": ["BTCUSDT"] * 30,
+            "time": ts_list,
+            "open": closes,
+            "high": [c + 1.0 for c in closes],
+            "low": [c - 1.0 for c in closes],
+            "close": closes,
+            "adjusted_close": closes,
+            "volume": [100.0 + i for i in range(30)],
+        }
+    )
+    df_unsorted = df_sorted.iloc[::-1].reset_index(drop=True)
+
+    b_sorted = Binance("binance", "2021-01-01", "2021-01-02", "1m")
+    b_sorted.dataframe = df_sorted.copy()
+    res_sorted = b_sorted.add_technical_indicator(["rsi_6", "macd"])
+
+    b_unsorted = Binance("binance", "2021-01-01", "2021-01-02", "1m")
+    b_unsorted.dataframe = df_unsorted.copy()
+    res_unsorted = b_unsorted.add_technical_indicator(["rsi_6", "macd"])
+
+    pd.testing.assert_frame_equal(res_unsorted, res_sorted)
+
+
+def test_clean_data_without_tic_column_no_key_error():
+    b = Binance("binance", "2021-01-01", "2021-01-02", "1m")
+    df_no_tic = pd.DataFrame(
+        {
+            "time": ["2021-01-01 00:01:00", "2021-01-01 00:00:00"],
+            "open": [101.0, 99.0],
+            "high": [102.0, 100.0],
+            "low": [100.0, 98.0],
+            "close": [101.5, 99.5],
+            "volume": [10.0, 20.0],
+        }
+    )
+    cleaned = b.clean_data(df_no_tic)
+    assert len(cleaned) == 2
+    assert "tic" not in cleaned.columns
+    assert cleaned["time"].tolist() == ["2021-01-01 00:00:00", "2021-01-01 00:01:00"]
+    assert cleaned["close"].tolist() == [99.5, 101.5]
+
+
+def test_ticks_to_1s_ohlcva_arrays_sorts_intra_second_millisecond_order(tmp_path):
+    day1_ms = int(pd.Timestamp("2021-01-02 00:00:00").value // 1_000_000)
+    csv_path = tmp_path / "intra_sec.csv"
+    # Chronologically: +2_200ms @ 101.0, +2_500ms @ 105.0, +2_800ms @ 103.0,
+    # but written out of order inside the same second.
+    pd.DataFrame(
+        {
+            "id": [1, 2, 3],
+            "Price": [103.0, 101.0, 105.0],
+            "volume": [1.0, 2.0, 3.0],
+            "f": [1, 2, 3],
+            "l": [1, 2, 3],
+            "time": [day1_ms + 2_800, day1_ms + 2_200, day1_ms + 2_500],
+            "m": [False, False, False],
+            "b": [True, True, True],
+        }
+    ).to_csv(csv_path, header=False, index=False)
+
+    sec_arr, ohlcva = Binance._ticks_to_1s_ohlcva_arrays(str(csv_path))
+    assert sec_arr.tolist() == [day1_ms // 1000 + 2]
+    assert ohlcva[0, 0] == pytest.approx(101.0)  # open = earliest ms
+    assert ohlcva[0, 1] == pytest.approx(105.0)  # high
+    assert ohlcva[0, 2] == pytest.approx(101.0)  # low
+    assert ohlcva[0, 3] == pytest.approx(103.0)  # close = latest ms
+    assert ohlcva[0, 4] == pytest.approx(6.0)

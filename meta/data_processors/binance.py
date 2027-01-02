@@ -15,6 +15,16 @@ import numpy as np
 import pandas as pd
 import requests
 
+try:
+    import pytz
+except ImportError:  # pragma: no cover
+    pytz = None
+
+try:
+    from dateutil import tz as _dateutil_tz
+except ImportError:  # pragma: no cover
+    _dateutil_tz = None
+
 from meta.config import BINANCE_BASE_URL
 from meta.config import TIME_ZONE_BERLIN
 from meta.config import TIME_ZONE_JAKARTA
@@ -99,28 +109,82 @@ def _series_to_finite_f64(series: pd.Series) -> np.ndarray:
     return np.where(np.isfinite(arr), arr, np.nan)
 
 
-def _utc_ns_to_local_datetime_index(ts_ns: np.ndarray) -> pd.DatetimeIndex:
+def _resolve_local_tz():
+    """Resolve the local system timezone, respecting TZ and /etc/localtime."""
+    if "TZ" in os.environ:
+        tz_name = os.environ["TZ"].lstrip(":").strip()
+        if not tz_name:
+            return dt.timezone.utc
+        if pytz is not None:
+            try:
+                return pytz.timezone(tz_name)
+            except Exception:
+                pass
+        if _dateutil_tz is not None:
+            resolved = _dateutil_tz.gettz(tz_name)
+            if resolved is not None:
+                return resolved
+    if os.path.islink("/etc/localtime"):
+        target = os.readlink("/etc/localtime")
+        if "zoneinfo/" in target:
+            zi_name = target.split("zoneinfo/", 1)[1]
+            if pytz is not None:
+                try:
+                    return pytz.timezone(zi_name)
+                except Exception:
+                    pass
+            if _dateutil_tz is not None:
+                resolved = _dateutil_tz.gettz(zi_name)
+                if resolved is not None:
+                    return resolved
+    if _dateutil_tz is not None:
+        return _dateutil_tz.tzlocal()
+    return dt.datetime.now().astimezone().tzinfo
+
+
+def _is_fixed_offset_tz(tz_obj) -> bool:
+    if isinstance(tz_obj, dt.timezone):
+        return True
+    if tz_obj is None:
+        return False
+    name = str(tz_obj)
+    return name in ("UTC", "Etc/UTC", "GMT", "Etc/GMT")
+
+
+def _utc_ns_to_local_datetime_index(ts_ns: np.ndarray, tz=None) -> pd.DatetimeIndex:
     """Convert UTC epoch nanoseconds to naive local DatetimeIndex matching datetime.fromtimestamp."""
     if ts_ns.size == 0:
         return pd.DatetimeIndex([])
-    min_off = (
-        dt.datetime.fromtimestamp(int(ts_ns.min()) // 1_000_000_000, dt.timezone.utc)
-        .astimezone()
-        .utcoffset()
-    )
-    max_off = (
-        dt.datetime.fromtimestamp(int(ts_ns.max()) // 1_000_000_000, dt.timezone.utc)
-        .astimezone()
-        .utcoffset()
-    )
-    if min_off is not None and min_off == max_off:
-        offset_ns = int(min_off.total_seconds()) * 1_000_000_000
+    target_tz = _resolve_local_tz() if tz is None else tz
+    # Restrict the constant-offset fast path strictly to genuinely fixed-offset zones
+    # (e.g. UTC or stdlib datetime.timezone) so DST-spanning ranges are never shifted.
+    if target_tz is dt.timezone.utc or str(target_tz) in ("UTC", "Etc/UTC"):
+        return pd.DatetimeIndex(ts_ns.view("datetime64[ns]"))
+    if isinstance(target_tz, dt.timezone):
+        offset = target_tz.utcoffset(None)
+        offset_ns = int(offset.total_seconds()) * 1_000_000_000 if offset else 0
         if offset_ns == 0:
             return pd.DatetimeIndex(ts_ns.view("datetime64[ns]"))
         return pd.DatetimeIndex((ts_ns + offset_ns).view("datetime64[ns]"))
-    return pd.DatetimeIndex(
-        [dt.datetime.fromtimestamp(int(ns) / 1_000_000_000.0) for ns in ts_ns]
+    return (
+        pd.DatetimeIndex(ts_ns.view("datetime64[ns]"), tz="UTC")
+        .tz_convert(target_tz)
+        .tz_localize(None)
     )
+
+
+def _local_datetimes_to_utc_ns(dt_col, tz=None) -> np.ndarray:
+    """Convert naive local (or tz-aware) datetimes to UTC epoch nanoseconds."""
+    dt_idx = pd.DatetimeIndex(dt_col)
+    if dt_idx.tz is None:
+        target_tz = _resolve_local_tz() if tz is None else tz
+        try:
+            dt_idx = dt_idx.tz_localize(target_tz)
+        except Exception:
+            dt_idx = dt_idx.tz_localize(
+                target_tz, ambiguous=True, nonexistent="shift_forward"
+            )
+    return dt_idx.tz_convert("UTC").tz_localize(None).asi8
 
 
 class Binance(_Base):
@@ -204,20 +268,22 @@ class Binance(_Base):
                         tic_arr = tic_arr[finite_mask]
 
                     if all_ts.size > 0:
-                        # Sort once on (ts_ns, tic) and deduplicate keeping last
-                        if all_ts.size > 1 and not bool(
-                            np.all(
-                                (all_ts[1:] > all_ts[:-1])
-                                | (
-                                    (all_ts[1:] == all_ts[:-1])
-                                    & (tic_arr[1:] >= tic_arr[:-1])
+                        # Sort on (ts_ns, tic) if needed, and always deduplicate keeping last
+                        if all_ts.size > 1:
+                            is_sorted = bool(
+                                np.all(
+                                    (all_ts[1:] > all_ts[:-1])
+                                    | (
+                                        (all_ts[1:] == all_ts[:-1])
+                                        & (tic_arr[1:] >= tic_arr[:-1])
+                                    )
                                 )
                             )
-                        ):
-                            order = np.lexsort((tic_arr, all_ts))
-                            all_ts = all_ts[order]
-                            all_vals = all_vals[order]
-                            tic_arr = tic_arr[order]
+                            if not is_sorted:
+                                order = np.lexsort((tic_arr, all_ts))
+                                all_ts = all_ts[order]
+                                all_vals = all_vals[order]
+                                tic_arr = tic_arr[order]
                             keep = np.empty(all_ts.size, dtype=bool)
                             keep[:-1] = (all_ts[1:] != all_ts[:-1]) | (
                                 tic_arr[1:] != tic_arr[:-1]
@@ -302,8 +368,9 @@ class Binance(_Base):
                 cleaned[col] = _series_to_finite_f64(cleaned[col])
 
         if "adjusted_close" not in cleaned.columns:
-            cleaned["adjusted_close"] = cleaned["close"]
-        else:
+            if "close" in cleaned.columns:
+                cleaned["adjusted_close"] = cleaned["close"]
+        elif "close" in cleaned.columns:
             adj = _series_to_finite_f64(cleaned["adjusted_close"])
             cleaned["adjusted_close"] = np.where(np.isnan(adj), cleaned["close"], adj)
 
@@ -321,8 +388,9 @@ class Binance(_Base):
             if cleaned.duplicated(subset=sort_cols).any():
                 cleaned.drop_duplicates(subset=sort_cols, keep="last", inplace=True)
 
-        if list(cleaned.columns) != _CLEAN_COLUMNS:
-            cleaned = cleaned[_CLEAN_COLUMNS]
+        present_clean = [c for c in _CLEAN_COLUMNS if c in cleaned.columns]
+        if list(cleaned.columns) != present_clean:
+            cleaned = cleaned[present_clean]
         cleaned.reset_index(drop=True, inplace=True)
         self.dataframe = cleaned
         return cleaned
@@ -334,22 +402,28 @@ class Binance(_Base):
         drop_na_timesteps: int = 1,
     ):
         """Vectorized per-ticker technical indicator computation without O(M^2) merges."""
+        if self.dataframe is None or self.dataframe.empty or not tech_indicator_list:
+            return self.dataframe
+
         import stockstats
 
         if "date" in self.dataframe.columns and "time" not in self.dataframe.columns:
             self.dataframe.rename(columns={"date": "time"}, inplace=True)
 
-        if self.dataframe is None or self.dataframe.empty or not tech_indicator_list:
-            return self.dataframe
-
+        sort_cols = [c for c in ("time", "tic") if c in self.dataframe.columns]
         df = self.dataframe.reset_index(drop=True)
+        if sort_cols:
+            df.sort_values(by=sort_cols, inplace=True, kind="mergesort")
+            df.reset_index(drop=True, inplace=True)
+
         if select_stockstats_talib == 1:
             self.dataframe = df
             self._add_technical_indicator_talib(tech_indicator_list)
             df = self.dataframe
         else:
-            # Group once by ticker and write indicator arrays directly into pre-allocated
-            # float64 columns to avoid O(M^2) merges, cross-ticker rolling bleed, and full-DF concat copies.
+            # Group once by ticker (in chronological order) and write indicator arrays
+            # directly into pre-allocated float64 columns to avoid O(M^2) merges,
+            # cross-ticker rolling bleed, and full-DF concat copies.
             n_rows = len(df)
             ind_cols: Dict[str, np.ndarray] = {
                 ind: np.full(n_rows, np.nan, dtype=np.float64)
@@ -371,9 +445,10 @@ class Binance(_Base):
             for ind in tech_indicator_list:
                 df[ind] = ind_cols[ind]
 
-        sort_cols = [c for c in ("time", "tic") if c in df.columns]
-        if sort_cols:
-            df.sort_values(by=sort_cols, inplace=True, kind="mergesort")
+        if select_stockstats_talib == 1:
+            sort_cols = [c for c in ("time", "tic") if c in df.columns]
+            if sort_cols:
+                df.sort_values(by=sort_cols, inplace=True, kind="mergesort")
 
         if drop_na_timesteps and "time" in df.columns and tech_indicator_list:
             has_na = df[tech_indicator_list].isna().any(axis=1)
@@ -406,24 +481,35 @@ class Binance(_Base):
 
         # Extract only the first 6 required fields directly without allocating 6 unused columns
         ts_col, o_col, h_col, l_col, c_col, v_col = list(zip(*raw))[:6]
-        try:
-            ts_ms = np.asarray(ts_col, dtype=np.int64)
-        except (ValueError, TypeError):
-            ts_ms = (
-                pd.to_numeric(pd.Series(list(ts_col)), errors="coerce")
-                .dropna()
-                .to_numpy(dtype=np.int64, copy=False)
-            )
-        ts_ns = ts_ms * 1_000_000
-
         open_arr = Binance._parse_col_f64(o_col)
         high_arr = Binance._parse_col_f64(h_col)
         low_arr = Binance._parse_col_f64(l_col)
         close_arr = Binance._parse_col_f64(c_col)
         vol_arr = Binance._parse_col_f64(v_col)
-        vals = np.column_stack(
-            (open_arr, high_arr, low_arr, close_arr, close_arr, vol_arr)
-        )
+        try:
+            ts_ms = np.asarray(ts_col, dtype=np.int64)
+            vals = np.column_stack(
+                (open_arr, high_arr, low_arr, close_arr, close_arr, vol_arr)
+            )
+        except (ValueError, TypeError):
+            ts_num = pd.to_numeric(pd.Series(list(ts_col)), errors="coerce").to_numpy(
+                dtype=np.float64, na_value=np.nan, copy=False
+            )
+            valid_ts = np.isfinite(ts_num)
+            if not valid_ts.any():
+                return None
+            ts_ms = ts_num[valid_ts].astype(np.int64)
+            vals = np.column_stack(
+                (
+                    open_arr[valid_ts],
+                    high_arr[valid_ts],
+                    low_arr[valid_ts],
+                    close_arr[valid_ts],
+                    close_arr[valid_ts],
+                    vol_arr[valid_ts],
+                )
+            )
+        ts_ns = ts_ms * 1_000_000
         return ts_ns, vals
 
     @staticmethod
@@ -481,9 +567,7 @@ class Binance(_Base):
                 new_df = self.get_binance_bars(str(curr_ms), symbol)
                 if new_df is None or new_df.empty:
                     break
-                ts_ns = (
-                    new_df["datetime"].to_numpy(dtype="datetime64[ns]").view("int64")
-                )
+                ts_ns = _local_datetimes_to_utc_ns(new_df["datetime"])
                 vals = np.column_stack(
                     (
                         _series_to_finite_f64(new_df["open"]),
@@ -529,12 +613,14 @@ class Binance(_Base):
             return empty_ts, empty_vals
 
         if len(ts_parts) == 1:
-            return ts_parts[0], val_parts[0]
-
-        all_ts = np.concatenate(ts_parts)
-        all_vals = np.concatenate(val_parts, axis=0)
-        ts_parts.clear()
-        val_parts.clear()
+            all_ts, all_vals = ts_parts[0], val_parts[0]
+            ts_parts.clear()
+            val_parts.clear()
+        else:
+            all_ts = np.concatenate(ts_parts)
+            all_vals = np.concatenate(val_parts, axis=0)
+            ts_parts.clear()
+            val_parts.clear()
 
         if not all_ordered_unique:
             order = np.argsort(all_ts, kind="mergesort")
@@ -586,7 +672,20 @@ class Binance(_Base):
             "limit": self.limit,
         }
         raw = requests.get(self.url, params=req_params).json()
-        return self._klines_to_dataframe(raw)
+        parsed = self._klines_to_arrays(raw)
+        if parsed is None:
+            return None
+        ts_ns, vals = parsed
+        data = {
+            "datetime": _utc_ns_to_local_datetime_index(ts_ns),
+            "open": vals[:, 0],
+            "high": vals[:, 1],
+            "low": vals[:, 2],
+            "close": vals[:, 3],
+            "volume": vals[:, 5],
+        }
+        data["adjusted_close"] = vals[:, 4]
+        return pd.DataFrame(data)
 
     def get_newest_bars(self, symbols, interval, limit):
         frames: List[pd.DataFrame] = []
@@ -792,12 +891,13 @@ class Binance(_Base):
                 np.empty((0, 5), dtype=np.float64),
             )
 
-        ts_sec = ts_ms_f64.astype(np.int64) // 1000
-        if ts_sec.size > 1 and not bool(np.all(ts_sec[1:] >= ts_sec[:-1])):
-            order = np.argsort(ts_sec, kind="mergesort")
-            ts_sec = ts_sec[order]
+        ts_ms = ts_ms_f64.astype(np.int64)
+        if ts_ms.size > 1 and not bool(np.all(ts_ms[1:] >= ts_ms[:-1])):
+            order = np.argsort(ts_ms, kind="mergesort")
+            ts_ms = ts_ms[order]
             price = price[order]
             vol = vol[order]
+        ts_sec = ts_ms // 1000
 
         change = np.empty(ts_sec.size, dtype=bool)
         change[0] = True
@@ -879,21 +979,18 @@ class Binance(_Base):
             if not csv_files:
                 continue
 
-            daily_bars = []
-            for csv_path in csv_files:
+            # First CSV is explicitly the T-1 warm-up slot (may be empty)
+            seed_sec, seed_ohlcva = self._ticks_to_1s_ohlcva_arrays(csv_files[0])
+            seed_row: Optional[np.ndarray] = (
+                seed_ohlcva[-1].copy() if seed_sec.size > 0 else None
+            )
+
+            day_specs: List[tuple] = []
+            for csv_path in csv_files[1:]:
                 sec_arr, ohlcva = self._ticks_to_1s_ohlcva_arrays(csv_path)
                 if sec_arr.size > 0:
-                    daily_bars.append((sec_arr, ohlcva))
-
-            if not daily_bars:
-                continue
-
-            # First file serves as T-1 warm-up day for midnight carry-over
-            seed_row: Optional[np.ndarray] = daily_bars[0][1][-1].copy()
-            day_specs: List[tuple] = []
-            for sec_arr, ohlcva in daily_bars[1:]:
-                day_start_sec = (int(sec_arr[0]) // 86400) * 86400
-                day_specs.append((day_start_sec, sec_arr, ohlcva))
+                    day_start_sec = (int(sec_arr[0]) // 86400) * 86400
+                    day_specs.append((day_start_sec, sec_arr, ohlcva))
 
             if not day_specs:
                 continue
