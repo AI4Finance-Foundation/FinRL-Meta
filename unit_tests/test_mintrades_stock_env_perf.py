@@ -355,10 +355,25 @@ def test_nullable_dtypes_na_index_and_float32_action_precision():
         print_verbosity=0,
     )
     env.reset()
-    # float32(0.29) * 100 == 29.0 in float32 (whereas float64 promotion gives 28.999999 -> 28)
-    env.step(np.array([0.29, 0.29], dtype=np.float32))
+    # float32(0.29) * 100 == 29.0 in float32 (even when another entry is non-finite)
+    env.step(np.array([0.29, np.nan], dtype=np.float32))
     assert env.actions_memory[-1][0] == 29
-    assert env.actions_memory[-1][1] == 29
+    assert env.actions_memory[-1][1] == 0
+    # Sell STK1 back to 0 shares before the pd.NA day so STK1 is unheld on day 2
+    env.step(np.array([0.0, -0.29], dtype=np.float32))
+    assert env.state[4] == 0.0
+
+    # Step across the pd.NA close day (day 2) while STK1 has 0 shares:
+    # step 1 lands on day 2 (non-terminal, appends day-2 asset & computes reward),
+    # step 2 is terminal on day 2; asset_memory and rewards must remain strictly finite.
+    _, r2, term2, _, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
+    assert not term2
+    assert np.isfinite(env.asset_memory[-1])
+    assert np.isfinite(r2)
+    _, r3, term3, _, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
+    assert term3
+    assert all(np.isfinite(v) for v in env.asset_memory)
+    assert np.isfinite(r3)
 
     # Index containing NaN must not corrupt the last day via factorize code == -1
     df_na = pd.DataFrame(
@@ -392,3 +407,164 @@ def test_nullable_dtypes_na_index_and_float32_action_precision():
     assert env_na._close_panel[2, 0] == pytest.approx(55.0)
     # Row with index=NaN (close=999.0, factorize code == -1) must be excluded
     assert np.isnan(env_na._close_panel[2, 1])
+
+
+def test_preindex_panel_rejects_noncontiguous_and_inconsistent_ticker_order():
+    dates = pd.date_range("2022-01-01", periods=3, freq="B")
+    df_a = pd.DataFrame(
+        {
+            "date": dates,
+            "tic": "AAA",
+            "close": [10.0, 11.0, 12.0],
+            "macd": [1.0, 2.0, 3.0],
+        },
+        index=pd.Index([0, 1, 2]),
+    )
+    df_b = pd.DataFrame(
+        {
+            "date": dates,
+            "tic": "BBB",
+            "close": [100.0, 110.0, 120.0],
+            "macd": [10.0, 20.0, 30.0],
+        },
+        index=pd.Index([0, 1, 2]),
+    )
+    # 1) Sorted by (tic, date): index = [0, 1, 2, 0, 1, 2] has counts == [2, 2, 2]
+    df_tic_sorted = pd.concat([df_a, df_b], axis=0)
+    env1 = StockTradingEnvMinTrades(
+        df=df_tic_sorted,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=7,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    np.testing.assert_allclose(env1._close_panel[:, 0], [10.0, 11.0, 12.0])
+    np.testing.assert_allclose(env1._close_panel[:, 1], [100.0, 110.0, 120.0])
+    np.testing.assert_allclose(env1._tech_panel[:, 0, 0], [1.0, 2.0, 3.0])
+    np.testing.assert_allclose(env1._tech_panel[:, 0, 1], [10.0, 20.0, 30.0])
+
+    # 2) Day-contiguous but inconsistent per-day ticker ordering ([AAA, BBB] vs [BBB, AAA])
+    df_swapped = pd.DataFrame(
+        {
+            "date": [dates[0], dates[0], dates[1], dates[1]],
+            "tic": ["AAA", "BBB", "BBB", "AAA"],
+            "close": [10.0, 100.0, 110.0, 11.0],
+            "macd": [1.0, 10.0, 20.0, 2.0],
+        },
+        index=pd.Index([0, 0, 1, 1]),
+    )
+    env2 = StockTradingEnvMinTrades(
+        df=df_swapped,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=7,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    assert env2._close_panel.shape == (2, 2)
+    np.testing.assert_allclose(env2._close_panel[0], [10.0, 100.0])
+    np.testing.assert_allclose(env2._close_panel[1], [110.0, 11.0])
+
+
+def test_cash_constrained_buys_follow_descending_action_priority():
+    df = _make_df(stock_dim=2, num_days=4, closes=np.full((4, 2), 100.0))
+    techs = ["macd"]
+    env = StockTradingEnvMinTrades(
+        df=df,
+        stock_dim=2,
+        hmax=100,
+        initial_amount=150.0,  # enough for 1 share @ 100.1, not 2
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=techs,
+        print_verbosity=0,
+    )
+    env.reset()
+    # Stock 1 has higher action (1.0 > 0.1) so it must receive scarce cash first
+    env.step(np.array([0.1, 1.0], dtype=np.float32))
+    np.testing.assert_array_equal(env.actions_memory[-1], np.array([0, 1]))
+    np.testing.assert_array_equal(env.state[3:5], np.array([0.0, 1.0]))
+    assert env.state[0] == pytest.approx(150.0 - 100.1)
+
+
+def test_vectorized_sells_record_trade_history_and_fallback_tics_length():
+    # 1) Normal Phase 1 sell and turbulence liquidation both append {"profit": 0.0}
+    df = _make_df(
+        stock_dim=2,
+        num_days=4,
+        closes=np.full((4, 2), 100.0),
+        turbulence=np.array([0.0, 100.0, 0.0, 0.0]),
+    )
+    env = StockTradingEnvMinTrades(
+        df=df,
+        stock_dim=2,
+        hmax=50,
+        initial_amount=100_000.0,
+        num_stock_shares=[10, 10],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        turbulence_threshold=50.0,
+        print_verbosity=0,
+    )
+    env.reset()
+    # Step 0: normal Phase 1 sell of STK0 (1 sell -> 1 trade_history record)
+    env.step(np.array([-0.1, 0.0], dtype=np.float32))
+    assert len(env.trade_history) == 1
+    assert env.trade_history[0] == {"profit": 0.0}
+    # Step 1: turbulence triggers at day 1 -> Step 2 liquidates both held stocks
+    env.step(np.array([0.0, 0.0], dtype=np.float32))
+    env.step(np.array([0.0, 0.0], dtype=np.float32))
+    assert len(env.trade_history) == 3
+    assert all(rec == {"profit": 0.0} for rec in env.trade_history)
+
+    # 2) Fallback panel where day 0 has fewer rows than stock_dim must pad _tics
+    dates = pd.date_range("2022-01-01", periods=3, freq="B")
+    df_short = pd.DataFrame(
+        {
+            "date": [dates[0], dates[1], dates[1], dates[2], dates[2]],
+            "tic": ["AAA", "AAA", "BBB", "AAA", "BBB"],
+            "close": [10.0, 11.0, 20.0, 12.0, 21.0],
+            "macd": [1.0, 2.0, 3.0, 4.0, 5.0],
+        },
+        index=pd.Index([0, 1, 1, 2, 2]),
+    )
+    env_short = StockTradingEnvMinTrades(
+        df=df_short,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    env_short.reset()
+    env_short.step(np.array([0.5, 0.5], dtype=np.float32))
+    df_act = env_short.save_action_memory()
+    assert list(df_act.columns) == ["AAA", "STK1"]
+    assert len(df_act) == 1

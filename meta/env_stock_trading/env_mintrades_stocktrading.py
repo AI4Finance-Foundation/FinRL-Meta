@@ -157,7 +157,30 @@ class StockTradingEnvMinTrades(gym.Env):
         else:
             counts = np.zeros(num_days, dtype=np.int64)
 
-        if all_valid_index and num_tics > 1 and bool(np.all(counts == self.stock_dim)):
+        is_contiguous_panel = False
+        if (
+            all_valid_index
+            and num_days > 0
+            and num_tics > 1
+            and bool(np.all(counts == self.stock_dim))
+        ):
+            if num_days == 1 or bool(
+                np.array_equal(
+                    index_codes.reshape(num_days, self.stock_dim),
+                    np.broadcast_to(
+                        np.arange(num_days, dtype=np.intp)[:, None],
+                        (num_days, self.stock_dim),
+                    ),
+                )
+            ):
+                if "tic" in self.df.columns:
+                    tic_2d = self.df["tic"].to_numpy().reshape(num_days, self.stock_dim)
+                    if num_days == 1 or bool(np.all(tic_2d == tic_2d[0])):
+                        is_contiguous_panel = True
+                else:
+                    is_contiguous_panel = True
+
+        if is_contiguous_panel:
             # Contiguous panel fast path (standard FinRL day-grouped DataFrame)
             self._close_panel = np.ascontiguousarray(
                 close_arr.reshape(num_days, self.stock_dim)
@@ -236,7 +259,18 @@ class StockTradingEnvMinTrades(gym.Env):
                         self._turbulence_panel[d] = risk_raw[rows[0]]
                     self._dates[d] = date_vals[rows[0]]
                     if d == 0 and tic_vals is not None:
-                        self._tics = tic_vals[rows].copy()
+                        day0_tics = tic_vals[rows]
+                        if day0_tics.size == self.stock_dim:
+                            self._tics = day0_tics.copy()
+                        elif day0_tics.size > self.stock_dim:
+                            self._tics = day0_tics[: self.stock_dim].copy()
+                        else:
+                            padded = np.empty(self.stock_dim, dtype=object)
+                            padded[: day0_tics.size] = day0_tics
+                            padded[day0_tics.size :] = [
+                                f"STK{i}" for i in range(day0_tics.size, self.stock_dim)
+                            ]
+                            self._tics = padded
 
         # Backward-compatibility attribute without keeping a full slice per step
         self._day_idx = self._resolve_day_index(self.day)
@@ -329,17 +363,30 @@ class StockTradingEnvMinTrades(gym.Env):
             self._has_profit = has_p
             self._has_loss = has_l
 
+    @staticmethod
+    def _portfolio_total_asset(
+        cash: float, prices: np.ndarray, shares: np.ndarray
+    ) -> float:
+        held = shares != 0.0
+        if held.all():
+            return float(cash + np.dot(prices, shares))
+        if held.any():
+            return float(cash + np.dot(prices[held], shares[held]))
+        return float(cash)
+
     def _compute_initial_total_asset(self) -> float:
         if self.initial:
             prices = self.state[1 : 1 + self.stock_dim]
             shares = self.state[1 + self.stock_dim : 1 + 2 * self.stock_dim]
-            return float(self.state[0] + np.dot(prices, shares))
+            return self._portfolio_total_asset(float(self.state[0]), prices, shares)
         prices = self.state[1 : 1 + self.stock_dim]
         prev_shares = np.asarray(
             self.previous_state[1 + self.stock_dim : 1 + 2 * self.stock_dim],
             dtype=np.float64,
         )
-        return float(self.previous_state[0] + np.dot(prices, prev_shares))
+        return self._portfolio_total_asset(
+            float(self.previous_state[0]), prices, prev_shares
+        )
 
     def _sell_stock(self, index: int, action: float) -> float:
         price = float(self.state[index + 1])
@@ -465,7 +512,9 @@ class StockTradingEnvMinTrades(gym.Env):
                 self._make_plot()
             prices = self.state[1 : 1 + self.stock_dim]
             shares = self.state[1 + self.stock_dim : 1 + 2 * self.stock_dim]
-            end_total_asset = float(self.state[0] + np.dot(prices, shares))
+            end_total_asset = self._portfolio_total_asset(
+                float(self.state[0]), prices, shares
+            )
 
             self.reward = self._get_reward()
 
@@ -486,16 +535,12 @@ class StockTradingEnvMinTrades(gym.Env):
 
         act_arr = np.asarray(actions)
         if not np.isfinite(act_arr).all():
-            act_arr = np.where(np.isfinite(act_arr), act_arr, 0.0)
+            act_arr = np.where(np.isfinite(act_arr), act_arr, act_arr.dtype.type(0))
         act_shares = (act_arr * self.hmax).astype(np.int64)
 
         if self.turbulence_threshold is not None:
             if self.turbulence >= self.turbulence_threshold:
                 act_shares = np.full(self.stock_dim, -self.hmax, dtype=np.int64)
-
-        prices = self.state[1 : 1 + self.stock_dim]
-        shares = self.state[1 + self.stock_dim : 1 + 2 * self.stock_dim]
-        begin_total_asset = float(self.state[0] + np.dot(prices, shares))
 
         executed_actions = np.zeros(self.stock_dim, dtype=np.int64)
         traded_any = False
@@ -523,6 +568,7 @@ class StockTradingEnvMinTrades(gym.Env):
                 self.cost += float(fees.sum())
                 n_sold = int(valid_sell.sum())
                 self.trades += n_sold
+                self.trade_history.extend([{"profit": 0.0}] * n_sold)
                 self.trade_days.add(self._get_date())
                 executed_actions[valid_sell] = -sell_shares.astype(np.int64)
                 traded_any = True
@@ -546,7 +592,9 @@ class StockTradingEnvMinTrades(gym.Env):
                 work_state[0] += float(proceeds.sum())
                 w_shares[sell_mask] -= sell_shares
                 self.cost += float(fees.sum())
-                self.trades += int(sell_mask.sum())
+                n_sold = int(sell_mask.sum())
+                self.trades += n_sold
+                self.trade_history.extend([{"profit": 0.0}] * n_sold)
                 self.trade_days.add(self._get_date())
                 executed_actions[sell_mask] = -sell_shares.astype(np.int64)
                 traded_any = True
@@ -567,9 +615,16 @@ class StockTradingEnvMinTrades(gym.Env):
                     )
                     total_buy = float(buy_amounts.sum())
                     if total_buy > cash:
-                        # Guard against floating-point rounding overshoot on exact floor boundary
-                        for k in np.flatnonzero(buy_shares > 0):
+                        # Allocate scarce cash in descending action-priority order
+                        # (breaking ties by ascending stock index).
+                        prio_order = np.argsort(-act_arr[buy_mask], kind="stable")
+                        for pos, k in enumerate(prio_order):
                             sh = int(buy_shares[k])
+                            if sh <= 0:
+                                continue
+                            if cash <= 0.0:
+                                buy_shares[prio_order[pos:]] = 0
+                                break
                             u = float(unit_costs[k])
                             amt = sh * u
                             if amt > cash:
@@ -626,7 +681,9 @@ class StockTradingEnvMinTrades(gym.Env):
             ].ravel()
         self.state = work_state
 
-        end_total_asset = float(work_state[0] + np.dot(w_prices, w_shares))
+        end_total_asset = self._portfolio_total_asset(
+            float(work_state[0]), w_prices, w_shares
+        )
 
         self.asset_memory.append(end_total_asset)
         self.date_memory.append(self._get_date())
