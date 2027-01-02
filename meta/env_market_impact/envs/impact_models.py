@@ -337,9 +337,19 @@ class ImpactModel(ABC):
                 idx[i] = self._get_or_create_slot(sym)
         else:
             to_idx = self._symbol_to_idx
+            unreg_slots: Dict[str, int] = {}
+            next_virtual = -1
             for i, sym in enumerate(symbols):
                 slot = to_idx.get(sym)
-                idx[i] = -1 if slot is None else slot
+                if slot is not None:
+                    idx[i] = slot
+                else:
+                    vslot = unreg_slots.get(sym)
+                    if vslot is None:
+                        vslot = next_virtual
+                        unreg_slots[sym] = vslot
+                        next_virtual -= 1
+                    idx[i] = vslot
         unique = self._indices_are_unique(idx)
         return idx, unique
 
@@ -814,7 +824,7 @@ class SqrtImpactModel(ImpactModel):
         v = np.asarray(volumes, dtype=np.float64)
         costs, shifts, valid = self._compute_batch(ts, p, sig, v)
         outlay = float(np.dot(ts, p) + costs.sum())
-        if outlay > cash_limit:
+        if not (outlay <= cash_limit):
             return False, costs, shifts
         if ts.size > 0 and (valid is None or valid.any()):
             idx = np.asarray(symbol_indices, dtype=np.intp)
@@ -1053,7 +1063,7 @@ class ACImpactModel(ImpactModel):
         v = np.asarray(volumes, dtype=np.float64)
         costs, shifts, valid = self._compute_batch(ts, p, sig, v)
         outlay = float(np.dot(ts, p) + costs.sum())
-        if outlay > cash_limit:
+        if not (outlay <= cash_limit):
             return False, costs, shifts
         if ts.size > 0 and (valid is None or valid.any()):
             idx = np.asarray(symbol_indices, dtype=np.intp)
@@ -1465,7 +1475,7 @@ class OWImpactModel(ImpactModel):
             ts, p, sig, v, idx, unique=unique, ensure_capacity=True
         )
         outlay = float(np.dot(ts, p) + costs.sum())
-        if outlay > cash_limit:
+        if not (outlay <= cash_limit):
             return False, costs, shifts
         if valid is None or valid.any():
             self._commit_ow_batch(idx, shifts, next_transient, valid, unique)
@@ -1573,6 +1583,6 @@ class BaselineImpactModel(ImpactModel):
         p = np.asarray(prices, dtype=np.float64)
         costs, shifts = self._compute_batch(ts, p)
         outlay = float(np.dot(ts, p) + costs.sum())
-        if outlay > cash_limit:
+        if not (outlay <= cash_limit):
             return False, costs, shifts
         return True, costs, shifts

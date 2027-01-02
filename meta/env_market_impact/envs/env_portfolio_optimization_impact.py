@@ -95,7 +95,7 @@ class PortfolioOptimizationImpactEnv(gym.Env):
             else np.where(valid_price, prices_f64, 0.0)
         )
 
-        valid_vol = np.isfinite(vol_f64)
+        valid_vol = np.isfinite(vol_f64) & (vol_f64 >= 0.0)
         self._all_finite_vol = bool(valid_vol.all())
         self._vol_f64 = (
             vol_f64 if self._all_finite_vol else np.where(valid_vol, vol_f64, 0.0)
@@ -302,11 +302,12 @@ class PortfolioOptimizationImpactEnv(gym.Env):
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Scale integer buy shares uniformly so notional + impact <= avail_cash.
 
-        Uses permutation-invariant scalar bisection over ``scale in [s_guess, 1.0]``
+        Uses permutation-invariant scalar bisection over ``scale in [0.0, 1.0]``
         so the resulting buy allocation is independent of stock ordering. Because
         superlinear impact makes ``s_guess = avail_cash / full_outlay`` a lower
         bound on the affordable scale, ``floor(buy_shares * s_guess) == 0`` does
-        not abort the search.
+        not abort the search, while 1-ULP rounding that pushes ``c_outlay`` above
+        ``avail_cash`` at ``s_guess`` cleanly bisects ``[0.0, s_guess]``.
         """
         if avail_cash <= 0.0 or full_outlay <= 0.0:
             return np.zeros_like(buy_shares), np.zeros(
@@ -335,6 +336,10 @@ class PortfolioOptimizationImpactEnv(gym.Env):
                 lo_cand = cand
                 if np.array_equal(cand, buy_shares):
                     hi = lo
+            else:
+                lo = 0.0
+                hi = s_guess
+                hi_cand = cand
 
         for _ in range(20):
             if hi - lo <= 1e-9 or np.array_equal(lo_cand, hi_cand):

@@ -469,3 +469,124 @@ def test_get_impact_history_after_expanding_registered_symbols():
     assert len(hist) == 2 + 3
     assert hist[hist["date"] == "2021-01-01"]["symbol"].tolist() == ["A", "B"]
     assert hist[hist["date"] == "2021-01-02"]["symbol"].tolist() == ["A", "B", "C"]
+
+
+def test_ow_preview_unregistered_distinct_vs_duplicate_symbols():
+    model = OWImpactModel(Y=0.6, perm_fraction=0.5, half_life_days=1.0)
+    trades = np.array([1000.0, 1000.0])
+    prices = np.array([100.0, 100.0])
+    vols = np.array([0.02, 0.02])
+    volumes = np.array([10_000.0, 10_000.0])
+
+    # Distinct unregistered symbols must get distinct negative virtual slots
+    # and never leak transient impact from one symbol onto another.
+    single_cost, _ = model.preview_trades_batch(
+        trades[:1], prices[:1], vols[:1], volumes[:1], symbols=["AAPL"]
+    )
+    distinct_costs, _ = model.preview_trades_batch(
+        trades, prices, vols, volumes, symbols=["AAPL", "MSFT"]
+    )
+    np.testing.assert_allclose(
+        distinct_costs, [single_cost[0], single_cost[0]], rtol=1e-12, atol=1e-12
+    )
+    assert len(model._perm_state) == 0
+    assert len(model._transient_states) == 0
+
+    # Duplicate unregistered symbol must share one virtual slot and match two
+    # sequential apply_trade calls without mutating model state.
+    dup_costs, _ = model.preview_trades_batch(
+        trades, prices, vols, volumes, symbols=["AAPL", "AAPL"]
+    )
+    ref = OWImpactModel(Y=0.6, perm_fraction=0.5, half_life_days=1.0)
+    r0 = ref.apply_trade(1000.0, 100.0, 0.02, 10_000.0, "AAPL")
+    r1 = ref.apply_trade(1000.0, 100.0, 0.02, 10_000.0, "AAPL")
+    np.testing.assert_allclose(dup_costs, [r0.cost, r1.cost], rtol=1e-12, atol=1e-12)
+    assert dup_costs[1] > dup_costs[0]
+    assert len(model._perm_state) == 0
+    assert len(model._transient_states) == 0
+
+    # Mix of registered and repeated unregistered symbols must also match sequential
+    mixed_model = OWImpactModel(Y=0.6, perm_fraction=0.5, half_life_days=1.0)
+    mixed_model.apply_trade(500.0, 100.0, 0.02, 10_000.0, "REG")
+    mixed_ref = OWImpactModel(Y=0.6, perm_fraction=0.5, half_life_days=1.0)
+    mixed_ref.apply_trade(500.0, 100.0, 0.02, 10_000.0, "REG")
+    syms = ["REG", "NEW1", "NEW2", "NEW1"]
+    ts_m = np.array([200.0, 1000.0, 1000.0, 800.0])
+    p_m = np.full(4, 100.0)
+    v_m = np.full(4, 0.02)
+    vol_m = np.full(4, 10_000.0)
+    mc, _ = mixed_model.preview_trades_batch(ts_m, p_m, v_m, vol_m, symbols=syms)
+    ref_c = np.array(
+        [
+            mixed_ref.apply_trade(ts_m[i], p_m[i], v_m[i], vol_m[i], syms[i]).cost
+            for i in range(4)
+        ]
+    )
+    np.testing.assert_allclose(mc, ref_c, rtol=1e-12, atol=1e-12)
+    assert len(mixed_model._perm_state) == 1
+    assert len(mixed_model._transient_states) == 1
+
+
+def test_fit_buys_to_cash_one_ulp_over_budget_at_s_guess():
+    prices = np.array([[1.0, 1.0], [1.0, 1.0]], dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e6)
+    cfg["tic_list"] = ["S0", "S1"]
+    model = BaselineImpactModel(basis_points=10)
+    env = PortfolioOptimizationImpactEnv(
+        cfg, initial_amount=10_000.0, impact_model=model
+    )
+    env.reset()
+
+    buy_shares = np.array([10], dtype=np.int64)
+    buy_prices = np.array([1.0], dtype=np.float64)
+    buy_vols = np.array([0.02], dtype=np.float64)
+    buy_volumes = np.array([1e6], dtype=np.float64)
+    buy_sym_idx = np.array([0], dtype=np.intp)
+    full_outlay = 10.01
+    avail_cash = float(np.nextafter(3.003, 0.0))
+
+    exec_shares, exec_costs = env._fit_buys_to_cash(
+        buy_shares,
+        buy_prices,
+        buy_vols,
+        buy_volumes,
+        buy_sym_idx,
+        avail_cash,
+        full_outlay,
+    )
+    np.testing.assert_array_equal(exec_shares, np.array([2], dtype=np.int64))
+    assert float(np.dot(exec_shares, buy_prices) + exec_costs.sum()) <= avail_cash
+
+
+def test_negative_volatility_sanitized_and_nan_outlay_rejected():
+    prices = np.array([[100.0, 100.0], [100.0, 100.0]], dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e5)
+    cfg["volatility_array"][1, 0] = -0.5
+    cfg["volatility_array"][1, 1] = -np.inf
+
+    model = SqrtImpactModel()
+    env = PortfolioOptimizationImpactEnv(
+        cfg, initial_amount=10_000.0, impact_model=model
+    )
+    assert np.all(env._vol_f64 >= 0.0)
+    assert np.all(np.isfinite(env._vol_f64))
+    env.reset()
+    _, reward, _, _, info = env.step(np.array([-100.0, 0.0, 0.0], dtype=np.float32))
+    assert info["cost"] >= 0.0
+    assert info["cash"] >= 0.0
+    assert np.isfinite(reward)
+
+    # NaN outlay must never commit permanent or transient impact state
+    for cls in (SqrtImpactModel, ACImpactModel, OWImpactModel, BaselineImpactModel):
+        m = cls()
+        idx = m.register_symbols(["S0"])
+        committed, _, _ = m.try_apply_trades_batch(
+            np.array([100.0]),
+            np.array([np.nan]),
+            np.array([0.02]),
+            np.array([1e5]),
+            idx,
+            cash_limit=1e6,
+        )
+        assert not committed
+        assert len(m._perm_state) == 0
