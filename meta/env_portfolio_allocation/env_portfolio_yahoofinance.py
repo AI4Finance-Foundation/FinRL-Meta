@@ -97,8 +97,8 @@ class StockPortfolioEnv(gym.Env):
         self.results_file = self.cwd / "results" / "rl"
         self.results_file.mkdir(parents=True, exist_ok=True)
 
-        self.df.time = pd.to_datetime(self.df.time)
-        self.sorted_times = sorted(set(self.df.time))
+        self.df = df
+        self._build_index()
 
         # action_space normalization and shape is self.stock_dim
         self.action_space = spaces.Box(low=0, high=1, shape=(self.action_space,))
@@ -113,16 +113,10 @@ class StockPortfolioEnv(gym.Env):
             ),
         )
 
-        # load data from a pandas dataframe
+        # load data from pre-indexed panel
         day = self.sorted_times[self.time_index]
-        # self.data = self.df[self.df["time"] == day]
-        # self.covs = self.data["cov_list"].values[0]
-        # self.state = np.append(
-        #     np.array(self.covs),
-        #     [self.data[tech].values.tolist() for tech in self.tech_indicator_list],
-        #     axis=0,
-        # )
-        self.state, self.info = self.get_state_and_info_from_day(day)
+        self.state, self.info = self._get_state_and_info_from_index(self.time_index)
+        self.reward = 0.0
         self.terminal = False
         self.turbulence_threshold = turbulence_threshold
         # initalize state: inital portfolio return + individual stock return + individual weights
@@ -134,6 +128,138 @@ class StockPortfolioEnv(gym.Env):
         self.portfolio_return_memory = [0]
         self.actions_memory = [[1 / self.stock_dim] * self.stock_dim]
         self.date_memory = [day]
+
+    def _build_index(self):
+        """Pre-indexes sorted timestamps, per-day covariance references,
+        zero-copy technical indicator & close price views, and O(1) DataFrame
+        slice offsets.
+
+        Guarantees consistent canonical ticker ordering across days so
+        close-to-close returns and action memory columns stay aligned even when
+        the input DataFrame has interleaved or unsorted ticker rows.
+        """
+        time_vals = self.df["time"]
+        converted_time = None
+        if not pd.api.types.is_datetime64_any_dtype(time_vals):
+            time_vals = pd.to_datetime(time_vals)
+            converted_time = time_vals
+
+        if time_vals.isna().any():
+            raise ValueError(
+                "Input dataframe contains missing values (NaT/NaN) in 'time' column."
+            )
+
+        time_codes, sorted_times = pd.factorize(time_vals, sort=True)
+        self.sorted_times = sorted_times
+        self._time_index = pd.Index(sorted_times)
+
+        n_days = len(sorted_times)
+        n_rows = len(self.df)
+        if n_days == 0 or n_rows == 0:
+            self._sorted_df = self.df.copy().reset_index(drop=True)
+            self._time_offsets = np.zeros(n_days + 1, dtype=np.int64)
+            self._is_uniform_tics = False
+            self._day_covs = np.empty(0, dtype=object)
+            self._tech_2d = np.empty(
+                (0, len(self.tech_indicator_list)), dtype=np.float64
+            )
+            self._tech_3d = None
+            self._close_matrix = np.empty((0, self.stock_dim), dtype=np.float64)
+            return
+
+        if self.df["tic"].isna().any():
+            raise ValueError(
+                "Input dataframe contains missing values (NaN/None) in 'tic' column."
+            )
+
+        tic_codes, tic_list = pd.factorize(self.df["tic"], sort=False)
+        n_tics = len(tic_list)
+
+        # Check if already time-sorted with equal per-day counts and consistent ticker order
+        is_time_sorted = bool(np.all(time_codes[1:] >= time_codes[:-1]))
+        canonical_tic_rank = np.empty(n_tics, dtype=np.int64)
+        canonical_tic_rank[np.argsort(tic_list)] = np.arange(n_tics, dtype=np.int64)
+        ranked_tics = canonical_tic_rank[tic_codes]
+
+        already_aligned = False
+        if is_time_sorted and n_tics > 0:
+            counts = np.bincount(time_codes, minlength=n_days)
+            if np.all(counts == n_tics):
+                first_block = ranked_tics[:n_tics]
+                already_aligned = bool(
+                    np.array_equal(
+                        ranked_tics.reshape(n_days, n_tics),
+                        np.broadcast_to(first_block, (n_days, n_tics)),
+                    )
+                )
+
+        if already_aligned:
+            df_copy = self.df.copy(deep=True)
+            if converted_time is not None:
+                df_copy["time"] = converted_time
+            self._sorted_df = df_copy.reset_index(drop=True)
+            sorted_time_codes = time_codes
+        else:
+            df_copy = self.df.copy()
+            if converted_time is not None:
+                df_copy["time"] = converted_time
+            order = np.lexsort((ranked_tics, time_codes))
+            self._sorted_df = df_copy.iloc[order].reset_index(drop=True)
+            sorted_time_codes = time_codes[order]
+
+        counts = np.bincount(sorted_time_codes, minlength=n_days)
+        self._time_offsets = np.empty(n_days + 1, dtype=np.int64)
+        self._time_offsets[0] = 0
+        np.cumsum(counts, out=self._time_offsets[1:])
+
+        raw_day_covs = self._sorted_df["cov_list"].to_numpy()[self._time_offsets[:-1]]
+        first_cov = np.asarray(raw_day_covs[0], dtype=np.float64)
+        cov_dim = first_cov.shape[0]
+        self._is_uniform_tics = bool(np.all(counts == cov_dim))
+
+        if not already_aligned:
+            time_order = (
+                None if is_time_sorted else np.argsort(time_codes, kind="mergesort")
+            )
+            day_cov_list = list(raw_day_covs)
+            for d in range(n_days):
+                lo = self._time_offsets[d]
+                hi = self._time_offsets[d + 1]
+                day_ranks = (
+                    ranked_tics[lo:hi]
+                    if is_time_sorted
+                    else ranked_tics[time_order[lo:hi]]
+                )
+                m = len(day_ranks)
+                if m > 1 and not np.all(day_ranks[1:] >= day_ranks[:-1]):
+                    cov_mat = np.asarray(day_cov_list[d], dtype=np.float64)
+                    if cov_mat.ndim == 2 and cov_mat.shape == (m, m):
+                        perm = np.argsort(day_ranks, kind="mergesort")
+                        day_cov_list[d] = cov_mat[np.ix_(perm, perm)]
+            self._day_covs = np.empty(n_days, dtype=object)
+            self._day_covs[:] = day_cov_list
+        else:
+            self._day_covs = raw_day_covs
+
+        # Contiguous read-only tech/close views decoupled from caller's DataFrame
+        tech_vals = self._sorted_df[self.tech_indicator_list].to_numpy(
+            dtype=np.float64, copy=True
+        )
+        tech_vals.flags.writeable = False
+        self._tech_2d = tech_vals
+        if self._is_uniform_tics:
+            self._tech_3d = tech_vals.reshape(
+                n_days, cov_dim, len(self.tech_indicator_list)
+            )
+            self._close_matrix = (
+                self._sorted_df["close"]
+                .to_numpy(dtype=np.float64, copy=True)
+                .reshape(n_days, cov_dim)
+            )
+            self._close_matrix.flags.writeable = False
+        else:
+            self._tech_3d = None
+            self._close_matrix = None
 
     def step(self, actions):
         self.terminal = self.time_index >= len(self.sorted_times) - 1
@@ -168,38 +294,35 @@ class StockPortfolioEnv(gym.Env):
             return self.state, self.reward, self.terminal, False, self.info
 
         else:
-            # print("Model actions: ",actions)
-            # actions are the portfolio weight
-            # normalize to sum of 1
-            # if (np.array(actions) - np.array(actions).min()).sum() != 0:
-            #  norm_actions = (np.array(actions) - np.array(actions).min()) / (np.array(actions) - np.array(actions).min()).sum()
-            # else:
-            #  norm_actions = actions
-            if np.sum(actions) == 1 and np.min(actions) >= 0:
+            # actions are the portfolio weight; normalize to sum of 1
+            actions = np.asarray(actions, dtype=np.float64)
+            if np.isclose(np.sum(actions), 1.0, atol=1e-6) and np.min(actions) >= 0:
                 weights = actions
             else:
                 weights = self.softmax_normalization(actions)
-            # print("Normalized actions: ", weights)
             self.actions_memory.append(weights)
-            last_day_memory = self.data
 
-            # load next state
+            # load next state from pre-indexed panel
             self.time_index += 1
             day = self.sorted_times[self.time_index]
-            self.state, self.info = self.get_state_and_info_from_day(day)
-            # self.data = self.df[self.df["time"] == day]
-            # self.covs = self.data["cov_list"].values[0]
-            # self.state = np.append(
-            #     np.array(self.covs),
-            #     [self.data[tech].values.tolist() for tech in self.tech_indicator_list],
-            #     axis=0,
-            # )
-            # print(self.state)
-            # calcualte portfolio return
-            # individual stocks' return * weight
-            portfolio_return = sum(
-                ((self.data.close.values / last_day_memory.close.values) - 1) * weights
-            )
+            self.state, self.info = self._get_state_and_info_from_index(self.time_index)
+
+            # calculate portfolio return using ticker-aligned contiguous close prices
+            if self._close_matrix is not None:
+                curr_close = self._close_matrix[self.time_index]
+                prev_close = self._close_matrix[self.time_index - 1]
+            else:
+                curr_close = self.data.close.to_numpy(dtype=np.float64, copy=False)
+                prev_close = (
+                    self._sorted_df["close"]
+                    .iloc[
+                        self._time_offsets[self.time_index - 1] : self._time_offsets[
+                            self.time_index
+                        ]
+                    ]
+                    .to_numpy(dtype=np.float64, copy=False)
+                )
+            portfolio_return = float(np.dot((curr_close / prev_close) - 1.0, weights))
             # update portfolio value
             new_portfolio_value = self.portfolio_value * (1 + portfolio_return)
             self.portfolio_value = new_portfolio_value
@@ -211,8 +334,6 @@ class StockPortfolioEnv(gym.Env):
 
             # the reward is the new portfolio value or end portfolo value
             self.reward = new_portfolio_value
-            # print("Step reward: ", self.reward)
-            # self.reward = self.reward*self.reward_scaling
 
         return self.state, self.reward, self.terminal, False, self.info
 
@@ -220,42 +341,52 @@ class StockPortfolioEnv(gym.Env):
         self.time_index = 0
         self.asset_memory = [self.initial_amount]
         day = self.sorted_times[self.time_index]
-        self.state, self.info = self.get_state_and_info_from_day(day)
-        # self.data = self.df[self.df["time"] == day]
-        # self.covs = self.data["cov_list"].values[0]
-        # self.state = np.append(
-        #     np.array(self.covs),
-        #     [self.data[tech].values.tolist() for tech in self.tech_indicator_list],
-        #     axis=0,
-        # )
+        self.state, self.info = self._get_state_and_info_from_index(self.time_index)
         self.portfolio_value = self.initial_amount
-        # self.cost = 0
-        # self.trades = 0
+        self.reward = 0.0
         self.terminal = False
         self.portfolio_return_memory = [0]
         self.actions_memory = [[1 / self.stock_dim] * self.stock_dim]
         self.date_memory = [day]
         return self.state, self.info
 
-    def get_state_and_info_from_day(self, day):
-        self.data = self.df[self.df["time"] == day]
-        covs = self.data["cov_list"].values[0]
-        state = np.append(
-            np.array(covs),
-            [self.data[tech].values.tolist() for tech in self.tech_indicator_list],
-            axis=0,
-        )
+    def _get_state_and_info_from_index(self, day_idx):
+        lo = self._time_offsets[day_idx]
+        hi = self._time_offsets[day_idx + 1]
+        self.data = self._sorted_df.iloc[lo:hi]
+        if self._is_uniform_tics:
+            state = np.vstack((self._day_covs[day_idx], self._tech_3d[day_idx].T))
+        else:
+            tech_slice = self._tech_2d[lo:hi].T
+            state = np.vstack((self._day_covs[day_idx], tech_slice))
         info = {
-            "data": self.df[self.df.time <= day],
+            "data": self._sorted_df.iloc[:hi],
         }
         return state, info
+
+    def get_state_and_info_from_day(self, day):
+        if isinstance(day, (int, np.integer)):
+            day_idx = int(day)
+            if day_idx < 0:
+                day_idx += len(self.sorted_times)
+            if day_idx < 0 or day_idx >= len(self.sorted_times):
+                raise IndexError(
+                    "Day index {} out of range for {} trading days.".format(
+                        day, len(self.sorted_times)
+                    )
+                )
+        else:
+            day_idx = self._time_index.get_loc(day)
+        return self._get_state_and_info_from_index(day_idx)
 
     def render(self, mode="human"):
         return self.state
 
     def softmax_normalization(self, actions):
-        numerator = np.exp(actions)
-        denominator = np.sum(np.exp(actions))
+        actions = np.asarray(actions)
+        shifted = actions - np.max(actions)
+        numerator = np.exp(shifted)
+        denominator = np.sum(numerator)
         softmax_output = numerator / denominator
         return softmax_output
 
