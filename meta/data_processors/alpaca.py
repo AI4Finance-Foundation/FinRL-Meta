@@ -1,13 +1,16 @@
 from typing import List
 
-import alpaca_trade_api as tradeapi
+try:
+    import alpaca_trade_api as tradeapi
+except ImportError:
+    tradeapi = None
 import numpy as np
 import pandas as pd
 import pytz
 
 try:
     import pandas_market_calendars as tc
-except:
+except ImportError:
     print(
         "Cannot import pandas_market_calendars.",
         "If you are using python>=3.7, please install it.",
@@ -15,6 +18,16 @@ except:
     import trading_calendars as tc
 
     print("Use trading_calendars instead for alpaca processor.")
+_NYSE_CALENDAR = None
+
+
+def _get_nyse_calendar():
+    global _NYSE_CALENDAR
+    if _NYSE_CALENDAR is None:
+        _NYSE_CALENDAR = tc.get_calendar("NYSE")
+    return _NYSE_CALENDAR
+
+
 # from basic_processor import _Base
 from meta.data_processors._base import _Base
 from meta.data_processors._base import calc_time_zone
@@ -49,7 +62,12 @@ class Alpaca(_Base):
         **kwargs,
     ):
         super().__init__(data_source, start_date, end_date, time_interval, **kwargs)
-        if kwargs["API"] is None:
+        if kwargs.get("API") is None:
+            if tradeapi is None:
+                raise ModuleNotFoundError(
+                    "alpaca_trade_api package is required when API is not provided. "
+                    "Install it with `pip install alpaca_trade_api`."
+                )
             try:
                 self.api = tradeapi.REST(
                     kwargs["API_KEY"],
@@ -78,7 +96,7 @@ class Alpaca(_Base):
         self.time_interval = time_interval
 
         date = start_date
-        data_df = pd.DataFrame()
+        frames = []
         while date != end_date:
             start_time = (date + pd.Timedelta("09:30:00")).isoformat()
             end_time = (date + pd.Timedelta("15:59:00")).isoformat()
@@ -92,7 +110,7 @@ class Alpaca(_Base):
                 ).df
                 barset["tic"] = tic
                 barset = barset.reset_index()
-                data_df = data_df.append(barset)
+                frames.append(barset)
             print(("Data before ") + end_time + " is successfully fetched")
             # print(data_df.head())
             date = date + pd.Timedelta(days=1)
@@ -103,9 +121,15 @@ class Alpaca(_Base):
             if date.isoformat()[-14:-6] != "00:00:00":
                 raise ValueError("Timezone Error")
 
-        data_df["time"] = data_df["timestamp"].apply(
-            lambda x: x.strftime("%Y-%m-%d %H:%M:%S")
-        )
+        data_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        if not data_df.empty and "timestamp" in data_df.columns:
+            ts_col = data_df["timestamp"]
+            if pd.api.types.is_datetime64_any_dtype(ts_col):
+                data_df["time"] = ts_col.dt.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                data_df["time"] = ts_col.apply(
+                    lambda x: x.strftime("%Y-%m-%d %H:%M:%S")
+                )
         self.dataframe = data_df
 
         self.save_data(save_path)
@@ -114,84 +138,171 @@ class Alpaca(_Base):
             f"Download complete! Dataset saved to {save_path}. \nShape of DataFrame: {self.dataframe.shape}"
         )
 
-    def clean_data(self):
-        df = self.dataframe.copy()
-        tic_list = np.unique(df.tic.values)
-
-        trading_days = self.get_trading_days(start=self.start, end=self.end)
-        # produce full time index
-        times = []
-        for day in trading_days:
-            current_time = pd.Timestamp(day + " 09:30:00").tz_localize(self.time_zone)
-            for _ in range(390):
-                times.append(current_time)
-                current_time += pd.Timedelta(minutes=1)
-        # create a new dataframe with full time series
-        new_df = pd.DataFrame()
-        for tic in tic_list:
-            tmp_df = pd.DataFrame(
-                columns=["open", "high", "low", "close", "volume"], index=times
+    @staticmethod
+    def _build_trading_minutes_index(
+        trading_days: List[str], time_zone: str
+    ) -> pd.DatetimeIndex:
+        """Builds the 390-minute (09:30..15:59) tz-aware market clock via pd.date_range."""
+        if not trading_days:
+            return pd.DatetimeIndex([], tz=time_zone)
+        day_ranges = [
+            pd.date_range(
+                start=pd.Timestamp(day + " 09:30:00").tz_localize(time_zone),
+                periods=390,
+                freq="1min",
             )
-            tic_df = df[df.tic == tic]
-            for i in range(tic_df.shape[0]):
-                tmp_df.loc[tic_df.iloc[i]["time"]] = tic_df.iloc[i][
-                    ["open", "high", "low", "close", "volume"]
-                ]
+            for day in trading_days
+        ]
+        if len(day_ranges) == 1:
+            return day_ranges[0]
+        return day_ranges[0].append(day_ranges[1:])
 
-            # if the close price of the first row is NaN
-            if str(tmp_df.iloc[0]["close"]) == "nan":
-                print(
-                    "The price of the first row for ticker ",
-                    tic,
-                    " is NaN. ",
-                    "It will filled with the first valid price.",
+    @staticmethod
+    def _to_epoch_ns(time_values, target_tz=None) -> np.ndarray:
+        """Converts a Datetime Series or DatetimeIndex (any tz or unit) to int64 UTC ns."""
+        if isinstance(time_values, pd.Series):
+            if not pd.api.types.is_datetime64_any_dtype(time_values):
+                time_values = pd.to_datetime(time_values)
+            if time_values.dt.tz is None:
+                if target_tz is not None:
+                    naive = (
+                        time_values.dt.tz_localize(target_tz)
+                        .dt.tz_convert("UTC")
+                        .dt.tz_localize(None)
+                    )
+                else:
+                    naive = time_values
+            else:
+                naive = time_values.dt.tz_convert("UTC").dt.tz_localize(None)
+            return naive.to_numpy(dtype="datetime64[ns]").view(np.int64)
+        idx = pd.DatetimeIndex(time_values)
+        if idx.tz is None:
+            if target_tz is not None:
+                naive_idx = (
+                    idx.tz_localize(target_tz).tz_convert("UTC").tz_localize(None)
                 )
-                for i in range(tmp_df.shape[0]):
-                    if str(tmp_df.iloc[i]["close"]) != "nan":
-                        first_valid_price = tmp_df.iloc[i]["close"]
-                        tmp_df.iloc[0] = [
-                            first_valid_price,
-                            first_valid_price,
-                            first_valid_price,
-                            first_valid_price,
-                            0.0,
-                        ]
-                        break
-            # if the close price of the first row is still NaN (All the prices are NaN in this case)
-            if str(tmp_df.iloc[0]["close"]) == "nan":
-                print(
-                    "Missing data for ticker: ",
-                    tic,
-                    " . The prices are all NaN. Fill with 0.",
-                )
-                tmp_df.iloc[0] = [
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]
+            else:
+                naive_idx = idx
+        else:
+            naive_idx = idx.tz_convert("UTC").tz_localize(None)
+        return naive_idx.to_numpy(dtype="datetime64[ns]").view(np.int64)
 
-            # forward filling row by row
-            for i in range(tmp_df.shape[0]):
-                if str(tmp_df.iloc[i]["close"]) == "nan":
-                    previous_close = tmp_df.iloc[i - 1]["close"]
-                    if str(previous_close) == "nan":
-                        raise ValueError
-                    tmp_df.iloc[i] = [
-                        previous_close,
-                        previous_close,
-                        previous_close,
-                        previous_close,
-                        0.0,
-                    ]
-            tmp_df = tmp_df.astype(float)
-            tmp_df["tic"] = tic
-            new_df = new_df.append(tmp_df)
+    @staticmethod
+    def _align_and_fill_panel(
+        df: pd.DataFrame,
+        tic_list: np.ndarray,
+        times: pd.DatetimeIndex,
+        log_missing: bool = True,
+    ) -> pd.DataFrame:
+        """Aligns all tickers onto `times` and fills missing OHLCV slots in O(N * T).
 
-        new_df = new_df.reset_index()
-        new_df = new_df.rename(columns={"index": "time"})
+        Missing close values (including leading NaNs and off-grid timestamps) are
+        filled via per-ticker leading backfill from the first valid close followed
+        by forward-fill (with volume set to 0.0), or 0.0 if a ticker has no valid
+        prices at all.
+        """
+        ohlcv_cols = ["open", "high", "low", "close", "volume"]
+        n_tics = len(tic_list)
+        n_times = len(times)
+        if n_tics == 0 or n_times == 0:
+            return pd.DataFrame(columns=["time"] + ohlcv_cols + ["tic"])
 
+        # Fast int64 nanosecond searchsorted handles strings, tz-naive, tz-aware, and any unit
+        target_tz = times.tz
+        time_ns = Alpaca._to_epoch_ns(df["time"], target_tz=target_tz)
+        grid_ns = Alpaca._to_epoch_ns(times, target_tz=target_tz)
+        pos = np.searchsorted(grid_ns, time_ns)
+        in_bounds = pos < n_times
+        matched = np.zeros(len(pos), dtype=bool)
+        matched[in_bounds] = grid_ns[pos[in_bounds]] == time_ns[in_bounds]
+        row_idx = np.nonzero(matched)[0]
+        t_idx = pos[matched]
+
+        tic_codes_all, unique_tics = pd.factorize(df["tic"], sort=True)
+        n_idx = tic_codes_all[row_idx]
+
+        ohlcv = np.full((n_tics, n_times, 5), np.nan, dtype=np.float64)
+        if len(row_idx) > 0:
+            vals = df.iloc[row_idx][ohlcv_cols].to_numpy(dtype=np.float64, copy=False)
+            ohlcv[n_idx, t_idx] = vals
+
+        # Vectorized per-ticker leading backfill + forward fill on missing close slots
+        close = ohlcv[:, :, 3]
+        missing = np.isnan(close)
+        if missing.any():
+            valid = ~missing
+            t_grid = np.broadcast_to(
+                np.arange(n_times, dtype=np.intp), (n_tics, n_times)
+            )
+            valid_idx = np.where(valid, t_grid, -1)
+            last_valid_idx = np.maximum.accumulate(valid_idx, axis=1)
+            has_valid = valid.any(axis=1)
+            first_valid_idx = np.argmax(valid, axis=1)
+            fill_idx = np.where(
+                last_valid_idx >= 0, last_valid_idx, first_valid_idx[:, None]
+            )
+            filled_close = close[np.arange(n_tics)[:, None], fill_idx]
+            if not np.all(has_valid):
+                filled_close[~has_valid, :] = 0.0
+
+            if log_missing:
+                leading_nan = missing[:, 0] & has_valid
+                for ti in np.nonzero(leading_nan)[0]:
+                    print(
+                        "The price of the first row for ticker ",
+                        unique_tics[ti],
+                        " is NaN. ",
+                        "It will filled with the first valid price.",
+                    )
+                for ti in np.nonzero(~has_valid)[0]:
+                    print(
+                        "Missing data for ticker: ",
+                        unique_tics[ti],
+                        " . The prices are all NaN. Fill with 0.",
+                    )
+
+            filled_missing = filled_close[missing]
+            ohlcv[:, :, 0][missing] = filled_missing
+            ohlcv[:, :, 1][missing] = filled_missing
+            ohlcv[:, :, 2][missing] = filled_missing
+            ohlcv[:, :, 3] = filled_close
+            ohlcv[:, :, 4][missing] = 0.0
+
+        flat_ohlcv = ohlcv.reshape(n_tics * n_times, 5)
+        time_col_out = times.take(np.tile(np.arange(n_times, dtype=np.intp), n_tics))
+        return pd.DataFrame(
+            {
+                "time": time_col_out,
+                "open": flat_ohlcv[:, 0],
+                "high": flat_ohlcv[:, 1],
+                "low": flat_ohlcv[:, 2],
+                "close": flat_ohlcv[:, 3],
+                "volume": flat_ohlcv[:, 4],
+                "tic": np.repeat(unique_tics, n_times),
+            }
+        )
+
+    def clean_data(self):
+        df = self.dataframe
+        if df.empty:
+            self.dataframe = pd.DataFrame(
+                columns=["time", "open", "high", "low", "close", "volume", "tic"]
+            )
+            print("Data clean finished!")
+            return
+
+        tic_list = np.unique(df.tic.values)
+        if not getattr(self, "time_zone", None):
+            self.time_zone = calc_time_zone(
+                tic_list.tolist(),
+                TIME_ZONE_SELFDEFINED,
+                USE_TIME_ZONE_SELFDEFINED,
+            )
+
+        trading_days = self.get_trading_days(start=self.start_date, end=self.end_date)
+        times = self._build_trading_minutes_index(trading_days, self.time_zone)
+
+        new_df = self._align_and_fill_panel(df, tic_list, times, log_missing=True)
         print("Data clean finished!")
 
         self.dataframe = new_df
@@ -331,7 +442,7 @@ class Alpaca(_Base):
     #     return price_array, tech_array, turbulence_array
 
     def get_trading_days(self, start, end):
-        nyse = tc.get_calendar("NYSE")
+        nyse = _get_nyse_calendar()
         # df = nyse.sessions_in_range(
         #     pd.Timestamp(start, tz=pytz.UTC), pd.Timestamp(end, tz=pytz.UTC)
         # )
@@ -342,79 +453,22 @@ class Alpaca(_Base):
     def fetch_latest_data(
         self, ticker_list, time_interval, tech_indicator_list, limit=100
     ) -> pd.DataFrame:
-        data_df = pd.DataFrame()
+        frames = []
         for tic in ticker_list:
             barset = self.api.get_barset([tic], time_interval, limit=limit).df[tic]
             barset["tic"] = tic
             barset = barset.reset_index()
-            data_df = data_df.append(barset)
+            frames.append(barset)
 
-        data_df = data_df.reset_index(drop=True)
+        data_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         start_time = data_df.time.min()
         end_time = data_df.time.max()
-        times = []
-        current_time = start_time
-        end = end_time + pd.Timedelta(minutes=1)
-        while current_time != end:
-            times.append(current_time)
-            current_time += pd.Timedelta(minutes=1)
+        times = pd.date_range(start=start_time, end=end_time, freq="1min")
 
-        df = data_df.copy()
-        new_df = pd.DataFrame()
-        for tic in ticker_list:
-            tmp_df = pd.DataFrame(
-                columns=["open", "high", "low", "close", "volume"], index=times
-            )
-            tic_df = df[df.tic == tic]
-            for i in range(tic_df.shape[0]):
-                tmp_df.loc[tic_df.iloc[i]["time"]] = tic_df.iloc[i][
-                    ["open", "high", "low", "close", "volume"]
-                ]
-
-                if str(tmp_df.iloc[0]["close"]) == "nan":
-                    for i in range(tmp_df.shape[0]):
-                        if str(tmp_df.iloc[i]["close"]) != "nan":
-                            first_valid_close = tmp_df.iloc[i]["close"]
-                            tmp_df.iloc[0] = [
-                                first_valid_close,
-                                first_valid_close,
-                                first_valid_close,
-                                first_valid_close,
-                                0.0,
-                            ]
-                            break
-                if str(tmp_df.iloc[0]["close"]) == "nan":
-                    print(
-                        "Missing data for ticker: ",
-                        tic,
-                        " . The prices are all NaN. Fill with 0.",
-                    )
-                    tmp_df.iloc[0] = [
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ]
-
-            for i in range(tmp_df.shape[0]):
-                if str(tmp_df.iloc[i]["close"]) == "nan":
-                    previous_close = tmp_df.iloc[i - 1]["close"]
-                    if str(previous_close) == "nan":
-                        raise ValueError
-                    tmp_df.iloc[i] = [
-                        previous_close,
-                        previous_close,
-                        previous_close,
-                        previous_close,
-                        0.0,
-                    ]
-            tmp_df = tmp_df.astype(float)
-            tmp_df["tic"] = tic
-            new_df = new_df.append(tmp_df)
-
-        new_df = new_df.reset_index()
-        new_df = new_df.rename(columns={"index": "time"})
+        new_df = self._align_and_fill_panel(
+            data_df, np.unique(data_df.tic.values), times, log_missing=True
+        )
+        self.dataframe = new_df
 
         df = self.add_technical_indicator(new_df, tech_indicator_list)
         df["VIXY"] = 0
@@ -430,13 +484,14 @@ class Alpaca(_Base):
 
     def get_portfolio_history(self, start, end):
         trading_days = self.get_trading_days(start, end)
-        df = pd.DataFrame()
+        frames = []
         for day in trading_days:
-            df = df.append(
+            frames.append(
                 self.api.get_portfolio_history(
                     date_start=day, timeframe="5Min"
                 ).df.iloc[:79]
             )
+        df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         equities = df.equity.values
         cumu_returns = equities / equities[0]
         cumu_returns = cumu_returns[~np.isnan(cumu_returns)]
