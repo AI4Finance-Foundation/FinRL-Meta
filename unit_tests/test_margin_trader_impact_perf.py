@@ -500,3 +500,308 @@ def test_reset_preserves_spaces_and_negative_volatility_sanitized():
     env.reset()
     assert id(env.observation_space) == obs_space_id
     assert id(env.action_space) == act_space_id
+
+
+def test_nan_and_nonpositive_prices_preserve_existing_long_and_short_holdings():
+    prices = np.array(
+        [
+            [np.nan, 0.0, -5.0],
+            [100.0, 100.0, 100.0],
+            [np.nan, np.nan, np.nan],
+            [100.0, 100.0, 100.0],
+        ],
+        dtype=np.float32,
+    )
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e5)
+
+    for act in (
+        np.array([0.0, 0.0, 0.0], dtype=np.float32),
+        np.array([-1.0, -1.0, -1.0], dtype=np.float32),
+        np.array([1.0, 1.0, 1.0], dtype=np.float32),
+    ):
+        init_ms = {
+            "long_cash": 10_000.0,
+            "loan": 0.0,
+            "long_equity": 22_500.0,
+            "short_limit": 5_000.0,
+            "short_credit": 20_000.0,
+            "short_equity": 10_000.0,
+            "stocks": np.array([100.0, -50.0, 25.0], dtype=np.float64),
+        }
+        env = MarginTraderImpactEnv(
+            cfg,
+            initial_capital=1e5,
+            max_stock_pct=0.5,
+            impact_model=SqrtImpactModel(),
+            initial_margin_state=init_ms,
+        )
+        env.reset(options={"reset_impact_model": True})
+        limit_before = env.short_limit
+
+        # Step 1 trades at day-0 (NaN/0/-5) and marks to day-1 (100, 100, 100)
+        _, reward, _, _, info = env.step(act)
+        assert info["trades"] == []
+        np.testing.assert_allclose(env.stocks, [100.0, -50.0, 25.0])
+        assert env.long_equity == pytest.approx(22_500.0)
+        assert env.short_equity == pytest.approx(10_000.0)
+        assert env.short_limit == pytest.approx(limit_before)
+        assert np.isfinite(reward)
+
+        # Step 2 trades at day-1 (100) and marks to day-2 (NaN) without wiping positions
+        _, reward2, _, _, _ = env.step(np.array([0.0, 0.0, 0.0], dtype=np.float32))
+        assert np.isfinite(reward2)
+        assert env.stocks[0] > 0.0
+        assert env.stocks[1] < 0.0
+        assert env.stocks[2] > 0.0
+
+    # Direct _execute_batch_trades call with NaN/<=0 prices must also gate Phase 2a/2b
+    env_direct = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e5,
+        max_stock_pct=0.5,
+        impact_model=SqrtImpactModel(),
+        initial_margin_state=init_ms,
+    )
+    env_direct.reset(options={"reset_impact_model": True})
+    p_bad = np.array([np.nan, 0.0, -10.0], dtype=np.float64)
+    v_ok = np.array([0.02, 0.02, 0.02], dtype=np.float64)
+    vol_ok = np.array([1e5, 1e5, 1e5], dtype=np.float64)
+    tp = env_direct._calculate_turnover_percentiles(
+        np.array([100.0, 100.0, 100.0]), vol_ok
+    )
+    trades_direct = []
+    env_direct._execute_batch_trades(
+        p_bad,
+        v_ok,
+        vol_ok,
+        np.array([0, 1], dtype=np.intp),
+        np.array([1, 2], dtype=np.intp),
+        np.array([-100, -50, 50], dtype=np.int64),
+        tp,
+        trades_direct,
+    )
+    assert trades_direct == []
+    np.testing.assert_allclose(env_direct.stocks, [100.0, -50.0, 25.0])
+
+
+def test_rejected_sell_long_during_flip_does_not_open_short():
+    # Extreme volatility causes Phase 1a sell_long impact > notional (proceeds <= 0),
+    # so the long position stays positive and Phase 2a must NOT open a short on it.
+    prices = np.full((4, 1), 10.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=50.0, volume=10.0)
+    init_ms = {
+        "long_cash": 0.0,
+        "loan": 0.0,
+        "long_equity": 100.0,
+        "short_limit": 500.0,
+        "short_credit": 700.0,
+        "short_equity": 200.0,
+        "stocks": np.array([10.0], dtype=np.float64),
+    }
+    model = SqrtImpactModel()
+    env = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=300.0,
+        max_stock_pct=1.0,
+        max_trade_volume_pct=1.0,
+        impact_model=model,
+        initial_margin_state=init_ms,
+    )
+    env.reset(options={"reset_impact_model": True})
+    limit_before = env.short_limit
+
+    _, _, _, _, info = env.step(np.array([-2.0], dtype=np.float32))
+    assert all(t["side"] not in ("sell", "short") for t in info["trades"])
+    assert env.stocks[0] == pytest.approx(10.0)
+    assert env.short_limit == pytest.approx(limit_before)
+    assert model.get_perm_state("STK0") == 0.0
+
+
+def test_cross_pr_ow_subclass_and_base_not_implemented_compat(monkeypatch):
+    # 1) Custom ImpactModel subclass inheriting a base preview_trades_batch that
+    #    raises NotImplementedError (post-#383 shape) must not crash or enter batch path.
+    def _base_not_impl(self, *args, **kwargs):
+        raise NotImplementedError("base preview_trades_batch")
+
+    monkeypatch.setattr(
+        ImpactModel, "preview_trades_batch", _base_not_impl, raising=False
+    )
+
+    class CustomNoBatchModel(ImpactModel):
+        def apply_trade(self, trade_size, price, volatility, volume, symbol):
+            return TradeImpact(cost=0.001 * abs(trade_size) * price, price_shift=0.0)
+
+    prices = np.full((5, 2), 100.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e5)
+    env_custom = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e5,
+        max_stock_pct=0.2,
+        impact_model=CustomNoBatchModel(),
+    )
+    assert not env_custom._can_preview_batch
+    env_custom.reset()
+    _, _, _, _, info_custom = env_custom.step(np.array([0.5, -0.5], dtype=np.float32))
+    assert len(info_custom["trades"]) == 2
+
+    # 2) Subclass of OWImpactModel inheriting _supports_vectorized_batch=True and
+    #    preview_trades_batch/apply_trades_batch from OWImpactModel (post-#383 shape)
+    #    must commit BOTH _perm_state AND _transient_states on sell_long & buy_long.
+    class TrackedOWModel(OWImpactModel):
+        pass
+
+    def _ow_preview(
+        self,
+        trade_sizes,
+        prices,
+        volatilities,
+        volumes,
+        symbols=None,
+        symbol_indices=None,
+    ):
+        # Non-mutating preview compatible with both pre-#383 and post-#383 OWImpactModel
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        if hasattr(self, "_compute_batch"):
+            if symbol_indices is not None:
+                idx = np.asarray(symbol_indices, dtype=np.intp)
+            elif hasattr(self, "_symbol_to_idx"):
+                idx = np.array([self._symbol_to_idx[s] for s in symbols], dtype=np.intp)
+            else:
+                idx = np.array(
+                    [
+                        (
+                            self._transient_states._get_active_idx(s)
+                            if self._transient_states._get_active_idx(s) is not None
+                            else -1
+                        )
+                        for s in symbols
+                    ],
+                    dtype=np.intp,
+                )
+            costs, shifts, _, _ = self._compute_batch(
+                ts,
+                p,
+                sig,
+                v,
+                idx,
+                unique=True,
+                ensure_capacity=hasattr(self, "_symbol_to_idx"),
+            )
+            return costs, shifts
+        costs = np.zeros(ts.shape[0], dtype=np.float64)
+        shifts = np.zeros(ts.shape[0], dtype=np.float64)
+        decay = float(np.exp(-self.kappa))
+        for k in range(ts.shape[0]):
+            if v[k] <= 0.0 or ts[k] == 0.0:
+                continue
+            abs_ts = abs(float(ts[k]))
+            inst = self.Y * float(sig[k]) * np.sqrt(abs_ts / float(v[k]))
+            sh = (
+                self.perm_fraction * inst * float(p[k])
+                if ts[k] > 0.0
+                else -self.perm_fraction * inst * float(p[k])
+            )
+            prev_tr = self._transient_states.get(symbols[k], 0.0) * decay
+            costs[k] = (
+                0.5 * abs(sh) * abs_ts
+                + (1.0 - self.perm_fraction) * inst * abs_ts * float(p[k])
+                + prev_tr * abs_ts * float(p[k])
+            )
+            shifts[k] = sh
+        return costs, shifts
+
+    def _ow_apply_batch(
+        self,
+        trade_sizes,
+        prices,
+        volatilities,
+        volumes,
+        symbols=None,
+        symbol_indices=None,
+    ):
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        p = np.asarray(prices, dtype=np.float64)
+        sig = np.asarray(volatilities, dtype=np.float64)
+        v = np.asarray(volumes, dtype=np.float64)
+        if hasattr(self, "_commit_ow_batch") and hasattr(self, "_symbol_to_idx"):
+            idx = (
+                np.asarray(symbol_indices, dtype=np.intp)
+                if symbol_indices is not None
+                else np.array([self._symbol_to_idx[s] for s in symbols], dtype=np.intp)
+            )
+            costs, shifts, valid, next_tr = self._compute_batch(
+                ts, p, sig, v, idx, unique=True, ensure_capacity=True
+            )
+            if valid is None or valid.any():
+                self._commit_ow_batch(idx, shifts, next_tr, valid, True)
+            return costs, shifts
+        syms = (
+            symbols
+            if symbols is not None
+            else [
+                self._idx_to_symbol[int(i)]
+                for i in np.asarray(symbol_indices, dtype=np.intp)
+            ]
+        )
+        costs = np.zeros(ts.shape[0], dtype=np.float64)
+        shifts = np.zeros(ts.shape[0], dtype=np.float64)
+        for k in range(ts.shape[0]):
+            res = self.apply_trade(
+                float(ts[k]), float(p[k]), float(sig[k]), float(v[k]), syms[k]
+            )
+            costs[k] = res.cost
+            shifts[k] = res.price_shift
+        return costs, shifts
+
+    monkeypatch.setattr(
+        OWImpactModel, "_supports_vectorized_batch", True, raising=False
+    )
+    monkeypatch.setattr(
+        OWImpactModel, "preview_trades_batch", _ow_preview, raising=False
+    )
+    monkeypatch.setattr(
+        OWImpactModel, "apply_trades_batch", _ow_apply_batch, raising=False
+    )
+
+    sub_model = TrackedOWModel(half_life_days=2.0, perm_half_life_days=5.0)
+    ref_model = OWImpactModel(half_life_days=2.0, perm_half_life_days=5.0)
+    env_sub = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e5,
+        max_stock_pct=0.2,
+        impact_model=sub_model,
+        initial_stocks=np.array([100.0, 50.0], dtype=np.float64),
+    )
+    env_ref = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e5,
+        max_stock_pct=0.2,
+        impact_model=ref_model,
+        initial_stocks=np.array([100.0, 50.0], dtype=np.float64),
+    )
+    assert env_sub._can_preview_batch
+    assert not env_sub._is_exact_builtin_impact
+
+    env_sub.reset(options={"reset_impact_model": True})
+    env_ref.reset(options={"reset_impact_model": True})
+
+    # Step 1: sell_long on STK0 and buy_long on STK1; Step 2: buy_long on STK0
+    for act in (
+        np.array([-1.0, 1.0], dtype=np.float32),
+        np.array([1.0, -0.5], dtype=np.float32),
+    ):
+        s_sub, r_sub, _, _, i_sub = env_sub.step(act)
+        s_ref, r_ref, _, _, i_ref = env_ref.step(act)
+        assert r_sub == pytest.approx(r_ref, rel=1e-9, abs=1e-9)
+        np.testing.assert_allclose(s_sub, s_ref, rtol=1e-5, atol=1e-5)
+        assert i_sub["cost"] == pytest.approx(i_ref["cost"], rel=1e-9)
+        for sym in ("STK0", "STK1"):
+            assert sub_model.get_perm_state(sym) == pytest.approx(
+                ref_model.get_perm_state(sym), rel=1e-12
+            )
+            assert sub_model._transient_states[sym] == pytest.approx(
+                ref_model._transient_states[sym], rel=1e-12
+            )
