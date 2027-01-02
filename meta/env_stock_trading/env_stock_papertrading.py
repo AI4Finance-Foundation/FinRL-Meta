@@ -337,7 +337,12 @@ class AlpacaPaperTrading:
             for index in np.flatnonzero(action > min_action):  # buy_index
                 tmp_cash = self.cash if self.cash > 0.0 else 0.0
                 px = float(self.price[index])
-                if tmp_cash <= 0.0 or not np.isfinite(px) or px <= 0.0:
+                if (
+                    tmp_cash <= 0.0
+                    or not np.isfinite(tmp_cash)
+                    or not np.isfinite(px)
+                    or px <= 0.0
+                ):
                     continue
                 buy_num_shares = min(tmp_cash // px, abs(int(action[index])))
                 qty = abs(int(buy_num_shares))
@@ -379,7 +384,7 @@ class AlpacaPaperTrading:
             time_interval=self.raw_time_interval,
             tech_indicator_list=self.tech_indicator_list,
         )
-        price_arr = np.asarray(price, dtype=np.float64)
+        price_arr = np.asarray(price, dtype=np.float64).ravel()
         tech_arr = np.asarray(tech, dtype=np.float32).ravel()
         n = len(self.stockUniverse)
         if price_arr.shape[0] != n:
@@ -480,7 +485,8 @@ class AlpacaPaperTrading:
             return np.zeros_like(arr, dtype=np.float64)
         # Single-buffer in-place evaluation: clamp exponent to [-500, 500] so
         # exp(500) < 1.5e217 (no overflow) and exp(-500) < 1e-217 (exact in float64).
-        z = arr * (-_EULER / thresh_f)
+        z = np.empty_like(arr, dtype=np.float64)
+        np.multiply(arr, -_EULER / thresh_f, out=z)
         np.clip(z, -500.0, 500.0, out=z)
         np.exp(z, out=z)
         z += 1.0

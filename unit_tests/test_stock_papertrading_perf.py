@@ -205,6 +205,15 @@ def test_sigmoid_sign_numerical_stability_and_zero_thresh():
     z_res = AlpacaPaperTrading.sigmoid_sign(np.array([1.0, -2.0]), 0.0)
     np.testing.assert_array_equal(z_res, np.zeros(2))
 
+    # 0-D np.ndarray input must not raise TypeError and must match scalar value
+    arr0 = np.array(15.0)
+    res0 = AlpacaPaperTrading.sigmoid_sign(arr0, 30.0)
+    assert float(res0) == pytest.approx(expected[2], rel=1e-13, abs=1e-15)
+    assert float(arr0) == 15.0
+    assert float(AlpacaPaperTrading.sigmoid_sign(np.array(15.0), 0.0)) == 0.0
+    assert np.isfinite(float(AlpacaPaperTrading.sigmoid_sign(np.array(1e6), 30.0)))
+    assert np.isfinite(float(AlpacaPaperTrading.sigmoid_sign(np.array(-1e6), 30.0)))
+
 
 def test_to_utc_timestamp_aware_and_naive():
     # Non-UTC aware datetime (EDT = UTC-4): 10:00 EDT == 14:00 UTC
@@ -383,3 +392,27 @@ def test_test_latency_positive_and_stock_env_empty_gym_contract(monkeypatch):
     obs2, rew, terminated, truncated, info2 = env.step(np.zeros(2, dtype=np.float32))
     assert obs2.shape == (7,) and obs2.dtype == np.float32
     assert rew == 0.0 and terminated is True and truncated is False and info2 == {}
+
+
+def test_trade_non_finite_cash_and_get_state_2d_price_ravel(monkeypatch):
+    class _InfCashFetcher(_FakeFetcher):
+        def fetch_latest_data(self, ticker_list, time_interval, tech_indicator_list):
+            n = len(ticker_list)
+            price = np.linspace(50.0, 100.0, n, dtype=np.float64).reshape(n, 1)
+            tech = np.linspace(-1.0, 1.0, self.n_tech, dtype=np.float64)
+            return price, tech, np.array([10.0], dtype=np.float64)
+
+    tickers = ["AAPL", "MSFT"]
+    actor = _DummyActor(2)
+    with torch.no_grad():
+        actor.bias.copy_(torch.tensor([0.5, 0.5]))
+    client = _FakeAlpacaClient(cash=10000.0)
+    trader = _make_trader(
+        monkeypatch, tickers, actor, client=client, fetcher=_InfCashFetcher(2)
+    )
+    state = trader.get_state()
+    assert state.shape == (3 + 3 * 2 + 4,)
+    # Infinite cash must be skipped safely without inf // px -> nan -> ValueError
+    client.account.cash = "inf"
+    trader.trade()
+    assert client.submitted_orders == []
