@@ -182,9 +182,11 @@ def test_fetch_latest_data_fixes_indentation_and_append(monkeypatch):
         return new_df
 
     def fake_df_to_array(df, tech_list, if_vix=True):
+        n_tics = 2
+        n_tech = len(tech_list) if tech_list is not None else 0
         return (
-            np.ones((5, 2)),
-            np.zeros((5, 2)),
+            np.ones((5, n_tics)),
+            np.zeros((5, n_tics * n_tech)),
             np.zeros(5),
         )
 
@@ -195,6 +197,7 @@ def test_fetch_latest_data_fixes_indentation_and_append(monkeypatch):
         ["AAPL", "MSFT"], "1Min", ["macd"], limit=5
     )
     assert latest_price.shape == (2,)
+    assert latest_tech.shape == (2,)
     assert latest_turb[0] == 20.5
 
     cleaned = captured["cleaned"]
@@ -300,7 +303,14 @@ def test_fetch_latest_data_preserves_ticker_order_halted_and_dataframe(monkeypat
     empty_df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
     vixy_df = pd.DataFrame({"close": [21.0]})
 
-    bar_map = {"MSFT": msft_df, "AAPL": aapl_df, "HALTED": empty_df, "VIXY": vixy_df}
+    bar_map = {
+        "MSFT": msft_df,
+        "AAPL": aapl_df,
+        "HALTED": empty_df,
+        "HALTED1": empty_df,
+        "HALTED2": empty_df,
+        "VIXY": vixy_df,
+    }
 
     def fake_get_barset(symbols, time_interval, limit=100):
         sym = symbols[0]
@@ -319,11 +329,13 @@ def test_fetch_latest_data_preserves_ticker_order_halted_and_dataframe(monkeypat
 
     def fake_df_to_array(df, tech_list, if_vix=True):
         tics = list(df["tic"].drop_duplicates())
+        n_tech = len(tech_list) if tech_list is not None else 0
         arr = np.array(
             [[df[df["tic"] == t]["close"].iloc[-1] for t in tics]] * len(times),
             dtype=np.float64,
         )
-        return arr, np.ones_like(arr), np.zeros(len(times))
+        tech_arr = np.ones((len(times), len(tics) * n_tech), dtype=np.float64)
+        return arr, tech_arr, np.zeros(len(times))
 
     monkeypatch.setattr(proc, "add_technical_indicator", fake_add_tech)
     monkeypatch.setattr(proc, "df_to_array", fake_df_to_array)
@@ -337,7 +349,7 @@ def test_fetch_latest_data_preserves_ticker_order_halted_and_dataframe(monkeypat
     assert list(cleaned["tic"].iloc[:3].unique()) == ["MSFT"]
     assert list(cleaned["tic"].iloc[3:].unique()) == ["AAPL"]
     np.testing.assert_allclose(latest_price, [202.2, 102.2])
-    assert latest_tech.shape == (2,)
+    assert latest_tech.shape == (4,)
     assert latest_turb[0] == 21.0
     assert proc.dataframe is sentinel_df
 
@@ -350,19 +362,21 @@ def test_fetch_latest_data_preserves_ticker_order_halted_and_dataframe(monkeypat
     assert list(cleaned_h["tic"].iloc[:3].unique()) == ["HALTED"]
     assert list(cleaned_h["tic"].iloc[3:].unique()) == ["AAPL"]
     np.testing.assert_allclose(latest_price_h, [0.0, 102.2])
-    assert latest_tech_h.shape == (2,)
+    assert latest_tech_h.shape == (4,)
 
-    # 3. All-empty barsets and empty ticker_list return safely without AttributeError
+    # 3. All-empty barsets (2 halted tickers -> shape (4,)) and empty ticker_list -> shape (0,)
     latest_price_empty, latest_tech_empty, latest_turb_empty = proc.fetch_latest_data(
-        ["HALTED"], "1Min", ["macd", "rsi"], limit=3
+        ["HALTED1", "HALTED2"], "1Min", ["macd", "rsi"], limit=3
     )
-    np.testing.assert_allclose(latest_price_empty, [0.0])
-    np.testing.assert_allclose(latest_tech_empty, [0.0, 0.0])
+    assert latest_price_empty.shape == (2,)
+    assert latest_tech_empty.shape == (4,)
+    np.testing.assert_allclose(latest_price_empty, [0.0, 0.0])
+    np.testing.assert_allclose(latest_tech_empty, [0.0, 0.0, 0.0, 0.0])
     assert latest_turb_empty[0] == 21.0
 
     lp0, lt0, _ = proc.fetch_latest_data([], "1Min", ["macd", "rsi"], limit=3)
-    assert len(lp0) == 0
-    assert len(lt0) == 2
+    assert lp0.shape == (0,)
+    assert lt0.shape == (0,)
     assert proc.dataframe is sentinel_df
 
 

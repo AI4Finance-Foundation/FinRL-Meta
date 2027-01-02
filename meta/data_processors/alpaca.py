@@ -559,10 +559,8 @@ class Alpaca(_Base):
 
         if new_df.empty:
             latest_price = np.zeros(len(ticker_list), dtype=np.float64)
-            latest_tech = np.zeros(
-                len(tech_indicator_list) if tech_indicator_list is not None else 0,
-                dtype=np.float64,
-            )
+            n_tech = len(tech_indicator_list) if tech_indicator_list is not None else 0
+            latest_tech = np.zeros(len(ticker_list) * n_tech, dtype=np.float64)
             return latest_price, latest_tech, latest_turb
 
         df = self.add_technical_indicator(new_df, tech_indicator_list)
