@@ -1,3 +1,7 @@
+import os
+from typing import List
+from typing import Optional
+
 import numpy as np
 import numpy.random as rd
 import pandas as pd
@@ -9,7 +13,7 @@ DataDir = "./dlmd"
 """load csv"""
 
 
-def split_df_by_time(df, time_col):
+def split_df_by_time(df: pd.DataFrame, time_col: str) -> List[pd.DataFrame]:
     """
     将包含日期时间列的 DataFrame 按照连续时间段分成多个小 DataFrame
 
@@ -20,24 +24,30 @@ def split_df_by_time(df, time_col):
     返回值：
     一个列表，其中每个元素都是按照连续时间段分好的 DataFrame。
     """
-    # 计算相邻时间值之间的差异
-    diffs = df[time_col].diff()
+    n = len(df)
+    if n == 0:
+        return []
 
-    # 找到时间段的分界点
-    breakpoints = diffs[diffs > pd.Timedelta(minutes=10)].index.tolist()
+    diffs = df[time_col].diff().to_numpy()
+    breakpoints = np.flatnonzero(diffs > pd.Timedelta(minutes=10))
 
-    # 按照时间段分割 DataFrame
-    dfs = []
+    dfs: List[pd.DataFrame] = []
     start = 0
     for bp in breakpoints:
-        dfs.append(df.iloc[start:bp])
-        start = bp + 1
-    dfs.append(df.iloc[start:])
+        bp_i = int(bp)
+        if bp_i > start:
+            dfs.append(df.iloc[start:bp_i])
+        start = bp_i
+    if start < n:
+        dfs.append(df.iloc[start:n])
 
     return dfs
 
 
-def get_data_of_arys_from_df(df):
+def get_data_of_arys_from_df(df: pd.DataFrame):
+    if df.empty:
+        raise ValueError("Cannot extract market data arrays from an empty DataFrame.")
+
     data = type("", (), {})()
     time_col = "ExchangeTS"
 
@@ -45,70 +55,136 @@ def get_data_of_arys_from_df(df):
     data.beg_ts = df.iloc[0][time_col]
     data.end_ts = df.iloc[-1][time_col]
 
-    data.ap1 = df.AskPrice1.values
-    data.bp1 = df.BidPrice1.values
+    data.ap1 = df["AskPrice1"].to_numpy(copy=False)
+    data.bp1 = df["BidPrice1"].to_numpy(copy=False)
 
-    data.av1 = df.AskVolume1.values
-    data.bv1 = df.BidVolume1.values
+    data.av1 = df["AskVolume1"].to_numpy(copy=False)
+    data.bv1 = df["BidVolume1"].to_numpy(copy=False)
 
-    data.px0 = df.LastPrice.values
-    vol = df.Volume.values
-    data.vol = np.insert(np.diff(vol), obj=0, values=vol[0])
+    data.px0 = df["LastPrice"].to_numpy(copy=False)
+    vol_raw = df["Volume"].to_numpy(copy=False)
+    vol = np.empty(vol_raw.shape[0], dtype=vol_raw.dtype)
+    vol[0] = vol_raw[0]
+    if vol_raw.shape[0] > 1:
+        np.subtract(vol_raw[1:], vol_raw[:-1], out=vol[1:])
+    data.vol = vol
     return data
 
 
 """week factors"""
 
 
-def moving_average(ary0, k):
-    window = np.ones(k) / k
-
-    ary1 = ary0.copy()
-    ary1[k - 1 :] = np.convolve(ary0, window, mode="valid")
-    for i in range(k):
-        ary1[i] = ary0[: i + 1].mean()
-    return ary1
-
-
-def get_arys_move_average_05_15_30(ary):
-    arys = []
-    for i, j in ((0, 5), (5, 15), (15, 30)):
-        _ary = moving_average(ary, k=j - i)
-        if i == 0:
-            _ary = ary
-        else:
-            _ary[i:] = _ary[:-i]
-            _ary[:i] = 0
-        arys.append(_ary)
-    return arys
+def _prefix_sum_f64(ary0: np.ndarray) -> tuple:
+    arr = np.asarray(ary0, dtype=np.float64)
+    n = arr.shape[0]
+    cs = np.empty(n + 1, dtype=np.float64)
+    cs[0] = 0.0
+    if n > 0:
+        np.cumsum(arr, out=cs[1:])
+    return arr, cs, n
 
 
-def get_week_factors_to_data(data):
-    px0 = data.px0
-    vol = data.vol
+def moving_average(ary0, k: int) -> np.ndarray:
+    if k <= 0:
+        raise ValueError(f"Window size k must be positive, got {k}.")
+    arr, cs, n = _prefix_sum_f64(ary0)
+    if n == 0:
+        return arr.copy()
 
-    ap1 = data.ap1
-    bp1 = data.bp1
+    out = np.empty(n, dtype=np.float64)
+    prefix = min(k - 1, n)
+    if prefix > 0:
+        inv = 1.0 / np.arange(1, prefix + 1, dtype=np.float64)
+        np.multiply(cs[1 : prefix + 1], inv, out=out[:prefix])
+    if n >= k:
+        np.subtract(cs[k : n + 1], cs[0 : n - k + 1], out=out[k - 1 :])
+        out[k - 1 :] *= 1.0 / k
+    return out
 
-    av1 = data.av1
-    bv1 = data.bv1
 
-    wol = vol + 1
+def get_arys_move_average_05_15_30(ary) -> List[np.ndarray]:
+    arr, cs, n = _prefix_sum_f64(ary)
+    ma5 = arr.copy()
+    ma15 = np.empty(n, dtype=np.float64)
+    ma30 = np.empty(n, dtype=np.float64)
+    inv_table = 1.0 / np.arange(1, min(14, n) + 1, dtype=np.float64) if n > 0 else None
+    _write_shifted_ma_from_cs_row(
+        cs, n, k=10, shift=5, out_row=ma15, inv_table=inv_table
+    )
+    _write_shifted_ma_from_cs_row(
+        cs, n, k=15, shift=15, out_row=ma30, inv_table=inv_table
+    )
+    return [ma5, ma15, ma30]
+
+
+def _write_shifted_ma_from_cs_row(
+    cs: np.ndarray,
+    n: int,
+    k: int,
+    shift: int,
+    out_row: np.ndarray,
+    inv_table: Optional[np.ndarray],
+) -> None:
+    """Fill contiguous ``out_row`` with ``moving_average(ary, k)`` shifted right by ``shift``."""
+    if n == 0:
+        return
+    z_pad = min(shift, n)
+    if z_pad > 0:
+        out_row[:z_pad] = 0.0
+    if z_pad >= n:
+        return
+
+    rem = n - shift
+    prefix = min(k - 1, rem)
+    dst_start = shift
+    dst_prefix_end = shift + prefix
+    if prefix > 0:
+        np.multiply(
+            cs[1 : prefix + 1],
+            inv_table[:prefix],
+            out=out_row[dst_start:dst_prefix_end],
+        )
+
+    if rem >= k:
+        full_len = rem - k + 1
+        dst_slice = out_row[dst_prefix_end : dst_prefix_end + full_len]
+        np.subtract(cs[k : k + full_len], cs[0:full_len], out=dst_slice)
+        dst_slice *= 1.0 / k
+
+
+def get_week_factors_to_data(data) -> np.ndarray:
+    px0 = np.asarray(data.px0, dtype=np.float64)
+    vol = np.asarray(data.vol, dtype=np.float64)
+    ap1 = np.asarray(data.ap1, dtype=np.float64)
+    bp1 = np.asarray(data.bp1, dtype=np.float64)
+    av1 = np.asarray(data.av1, dtype=np.float64)
+    bv1 = np.asarray(data.bv1, dtype=np.float64)
+
+    n = px0.shape[0]
+    wol = vol + 1.0
     rate_av1 = av1 / wol
     rate_bv1 = bv1 / wol
+    rate_sum = rate_av1 + rate_bv1
 
     press1 = ap1 * av1 - bp1 * bv1
-    press1_px = press1 / (av1 + bv1 + 1)
+    press1_px = press1 / (av1 + bv1 + 1.0)
     press1_pv = press1 / wol
     delta1_px = press1_px - px0
 
     amount0 = px0 * wol
-    amount1 = press1_px * (rate_av1 + rate_bv1)
-    weight_px = (amount1 + amount0) / wol
-    weight_vpx = (amount1 + amount0) / (rate_av1 + rate_bv1 + wol)
+    amount1 = press1_px * rate_sum
+    amt_sum = amount1 + amount0
+    weight_px = amt_sum / wol
+    weight_vpx = amt_sum / (rate_sum + wol)
 
-    week_factors = []
-    for ary in (
+    # Write into row-major (36, n) so every factor and shifted MA operates on
+    # contiguous L1/L2 cache lines, then transpose once to C-contiguous (n, 36).
+    out_t = np.empty((36, n), dtype=np.float64)
+    cs = np.empty(n + 1, dtype=np.float64)
+    cs[0] = 0.0
+    inv_table = 1.0 / np.arange(1, min(14, n) + 1, dtype=np.float64) if n > 0 else None
+
+    base_arrays = (
         px0,
         vol,
         rate_av1,
@@ -121,9 +197,21 @@ def get_week_factors_to_data(data):
         amount1,
         weight_px,
         weight_vpx,
-    ):
-        week_factors.extend(get_arys_move_average_05_15_30(ary))
-    return np.stack(week_factors, axis=1)
+    )
+    for idx, ary in enumerate(base_arrays):
+        r0 = idx * 3
+        out_t[r0] = ary
+        if n == 0:
+            continue
+        np.cumsum(ary, out=cs[1:])
+        _write_shifted_ma_from_cs_row(
+            cs, n, k=10, shift=5, out_row=out_t[r0 + 1], inv_table=inv_table
+        )
+        _write_shifted_ma_from_cs_row(
+            cs, n, k=15, shift=15, out_row=out_t[r0 + 2], inv_table=inv_table
+        )
+
+    return np.ascontiguousarray(out_t.T)
 
 
 """env"""
@@ -131,17 +219,29 @@ def get_week_factors_to_data(data):
 
 class FutureTradingVecEnv:
     def __init__(
-        self, num_envs=8, cost_pct=1e-4, max_position=64, max_holding=512, gpu_id=-1
+        self,
+        num_envs=8,
+        cost_pct=1e-4,
+        max_position=64,
+        max_holding=512,
+        gpu_id=-1,
+        data_path: Optional[str] = None,
+        datas: Optional[List] = None,
     ):
-        data_dir = DataDir
-        data_name = "cu_top1_2023-01-03_2023-03-07.csv"
-        data_path = f"{data_dir}/{data_name}"
+        if data_path is None:
+            data_path = os.path.join(DataDir, "cu_top1_2023-01-03_2023-03-07.csv")
 
         self.device = th.device(
             f"cuda:{gpu_id}" if (th.cuda.is_available() and (gpu_id >= 0)) else "cpu"
         )
 
-        datas = self.load_datas_from_disk(data_path)
+        if datas is None:
+            datas = self.load_datas_from_disk(data_path)
+        else:
+            datas = list(datas)
+        if not datas:
+            raise ValueError("FutureTradingVecEnv requires at least one data session.")
+
         self.datas = datas
         data = datas[0]
         assert isinstance(data.ins_id, str)
@@ -162,10 +262,15 @@ class FutureTradingVecEnv:
         self.max_holding = max_holding
 
         self.map_i_to_action = th.tensor((0, 1, 2, 4, -4, -2, -1), device=self.device)
+        self._trunc_false = th.zeros(self.num_envs, dtype=th.bool, device=self.device)
+        self._trunc_true = th.ones(self.num_envs, dtype=th.bool, device=self.device)
 
         # reset()
         self.px0 = None  # close price
         self.vol = None  # volume
+        self._vol_src = None
+        self._vol_ver = -1
+        self._vol_lim = None
         self.fac = None  # factors
         self.t = None
         self.max_t = None
@@ -185,7 +290,7 @@ class FutureTradingVecEnv:
         self.state_dim = position_dim + holding_dim + factors_dim
         self.action_dim = len(self.map_i_to_action)
         self.if_discrete = True
-        self.max_step = max([data.px0.shape[0] for data in datas])
+        self.max_step = max(d.px0.shape[0] for d in datas)
 
     def reset(self):
         self.t = 0
@@ -193,15 +298,36 @@ class FutureTradingVecEnv:
         rd_i_data = rd.randint(len(self.datas))
         data = self.datas[rd_i_data]
         self.data = data
-        self.px0 = th.tensor(data.px0, dtype=th.float32, device=self.device)
-        self.vol = th.tensor(data.vol, dtype=th.float32, device=self.device)
-        self.fac = th.tensor(data.week_factors, dtype=th.float32, device=self.device)
+        cached_dev = getattr(data, "_tensor_device", None)
+        if cached_dev != self.device:
+            px0_t = th.as_tensor(data.px0, dtype=th.float32, device=self.device)
+            vol_t = th.as_tensor(data.vol, dtype=th.float32, device=self.device)
+            data._px0_t = px0_t
+            data._vol_t = vol_t
+            data._vol_lim_t = th.clamp((vol_t * 0.5).to(th.long), min=0)
+            data._fac_t = th.as_tensor(
+                data.week_factors, dtype=th.float32, device=self.device
+            )
+            data._tensor_device = self.device
+        self.px0 = data._px0_t
+        self.vol = data._vol_t
+        self._vol_src = data._vol_t
+        self._vol_ver = data._vol_t._version
+        self._vol_lim = data._vol_lim_t
+        self.fac = data._fac_t
         self.max_t = data.px0.shape[0] - 1
-        self.asset = th.zeros(self.num_envs, dtype=th.float32, device=self.device)
-
-        self.amount = th.zeros(self.num_envs, dtype=th.float32, device=self.device)
-        self.position = th.zeros(self.num_envs, dtype=th.float32, device=self.device)
-        self.holding = th.zeros(self.num_envs, dtype=th.float32, device=self.device)
+        if self.asset is None:
+            self.asset = th.zeros(self.num_envs, dtype=th.float32, device=self.device)
+            self.amount = th.zeros(self.num_envs, dtype=th.float32, device=self.device)
+            self.position = th.zeros(
+                self.num_envs, dtype=th.float32, device=self.device
+            )
+            self.holding = th.zeros(self.num_envs, dtype=th.float32, device=self.device)
+        else:
+            self.asset.zero_()
+            self.amount.zero_()
+            self.position.zero_()
+            self.holding.zero_()
 
         obs = self.get_state()
         return obs, {}
@@ -233,35 +359,52 @@ class FutureTradingVecEnv:
         close_price = self.px0[self.t]
         volume = self.vol[self.t]
 
+        if not isinstance(action, th.Tensor):
+            action = th.as_tensor(action, dtype=th.long, device=self.device)
         a0_int = self.map_i_to_action[action]
 
-        # limit -max_position <= position <= +max_position
-        a1_int = a0_int.clip(
-            min=-self.max_position - self.position,
-            max=self.max_position - self.position,
-        )
-
-        # limit the trade_action when over max_holding, write before limit trade_volume
-        holding_mask = self.holding > self.max_holding
-        a1_int[holding_mask] = -self.position[holding_mask]
+        pos = self.position
 
         # limit -trade_volume <= trade_action <= +trade_volume
-        trade_volume = (volume * 0.5).to(th.long)
-        a1_int = a1_int.clip(min=-trade_volume, max=trade_volume)
+        if self.vol is self._vol_src and self.vol._version == self._vol_ver:
+            trade_volume = self._vol_lim[self.t]
+        else:
+            trade_volume = th.clamp((volume * 0.5).to(th.long), min=0)
 
-        # limit a1_int by _position, in order to empty position
-        _position = self.position + a1_int
-        _position_mask = (self.position * _position) < 0
-        a1_int[_position_mask] = -self.position[_position_mask]
+        # Apply volume and position clamps in commuting order:
+        # for pos in [-max_position, max_position], clamping a0 to [-V, V] and
+        # (pos + a1) to [-M, M] yields the exact same executed trade as clamping
+        # a0 to [-M - pos, M - pos] then [-V, V].
+        a1_int = th.clamp(a0_int, -trade_volume, trade_volume)
+        position = th.clamp(pos + a1_int, -self.max_position, self.max_position)
+
+        # limit the trade_action when over max_holding
+        holding_mask = self.holding > self.max_holding
+        if self.device.type == "cpu":
+            if holding_mask.any():
+                position = th.where(
+                    holding_mask,
+                    pos + th.clamp(-pos, -trade_volume, trade_volume),
+                    position,
+                )
+        else:
+            position = th.where(
+                holding_mask,
+                pos + th.clamp(-pos, -trade_volume, trade_volume),
+                position,
+            )
+
+        # limit position so trades flatten to 0 instead of flipping sign
+        position = th.where((pos * position) < 0, 0.0, position)
+        a1_exec = position - pos
 
         """update holding"""
-        position = self.position + a1_int
         position_mask = position == 0
-        self.holding[position_mask] = 0
-        self.holding += 1
+        self.holding.masked_fill_(position_mask, 0.0).add_(1.0)
 
-        """trade: update amount asset"""
-        amount = self.amount - a1_int * close_price - th.abs(a1_int) * self.cost_pct
+        """trade: update amount asset (commission scales with traded notional)"""
+        amount = self.amount - a1_exec * close_price
+        amount.sub_(a1_exec.abs() * (close_price * self.cost_pct))
         asset = amount + position * close_price
 
         """get reward"""
@@ -272,14 +415,14 @@ class FutureTradingVecEnv:
         self.asset = asset
 
         done = self.t >= self.max_t
-        if self.t >= self.max_t:
+        if done:
             state, info = self.reset()
         else:
             state, info = self.get_state(), {}
 
         terminal = position_mask  # position == 0
-        truncate = th.full((4,), done, dtype=th.bool)
-        return state, reward, terminal, truncate, {}
+        truncate = self._trunc_true if done else self._trunc_false
+        return state, reward, terminal, truncate, info
 
 
 def run():
