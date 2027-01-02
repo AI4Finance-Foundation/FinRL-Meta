@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from meta.env_portfolio_allocation.env_portfolio_yahoofinance import StockPortfolioEnv
 
@@ -198,3 +199,302 @@ def test_immediate_terminal_step_initializes_reward(tmp_path):
     assert truncated is False
     assert reward == 0.0
     assert state.shape == (5, 3)
+
+
+def test_non_uniform_tics_branch_with_k_less_than_m(tmp_path):
+    # Day 0 has M=4 stocks (4x4 cov), Day 1 has M=5 stocks (5x5 cov), K=2 (< M)
+    # so _is_uniform_tics is False and K < M exercises the non-uniform vstack path.
+    dates = pd.date_range("2020-01-02", periods=2, freq="B")
+    cov4 = np.eye(4, dtype=np.float64) * 0.01
+    cov5 = np.eye(5, dtype=np.float64) * 0.01
+    df_non_uniform = pd.DataFrame(
+        {
+            "time": [dates[0]] * 4 + [dates[1]] * 5,
+            "tic": ["TIC0", "TIC1", "TIC2", "TIC3"]
+            + ["TIC0", "TIC1", "TIC2", "TIC3", "TIC4"],
+            "close": [100.0, 100.0, 100.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0],
+            "ind_0": [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0, 50.0],
+            "ind_1": [-1.0, -2.0, -3.0, -4.0, -10.0, -20.0, -30.0, -40.0, -50.0],
+            "cov_list": [cov4] * 4 + [cov5] * 5,
+        }
+    )
+    tech_list = ["ind_0", "ind_1"]
+
+    env = StockPortfolioEnv(
+        df=df_non_uniform,
+        stock_dim=5,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=4,
+        action_space=5,
+        tech_indicator_list=tech_list,
+        cwd=str(tmp_path),
+    )
+    assert not env._is_uniform_tics
+    assert env._tech_3d is None
+    assert env._close_matrix is None
+
+    state0, _ = env.reset()
+    assert state0.shape == (6, 4)
+    assert len(env.data) == 4
+
+    # Loading day 1 (M = 5, K = 2) must NOT crash with shape (2, 2) broadcast error
+    state1, _ = env._get_state_and_info_from_index(1)
+    assert state1.shape == (7, 5)
+    assert len(env.data) == 5
+    np.testing.assert_allclose(state1[:5], cov5)
+    np.testing.assert_allclose(
+        state1[5], [10.0, 20.0, 30.0, 40.0, 50.0], rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        state1[6], [-10.0, -20.0, -30.0, -40.0, -50.0], rtol=1e-12, atol=1e-12
+    )
+
+    # Also test M=5 -> M=4 (K=2) direct lookup
+    df_5_to_4 = pd.DataFrame(
+        {
+            "time": [dates[0]] * 5 + [dates[1]] * 4,
+            "tic": ["TIC0", "TIC1", "TIC2", "TIC3", "TIC4"]
+            + ["TIC0", "TIC1", "TIC2", "TIC3"],
+            "close": [100.0] * 5 + [110.0] * 4,
+            "ind_0": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            "ind_1": [-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0],
+            "cov_list": [cov5] * 5 + [cov4] * 4,
+        }
+    )
+    env_5_to_4 = StockPortfolioEnv(
+        df=df_5_to_4,
+        stock_dim=5,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=5,
+        tech_indicator_list=tech_list,
+        cwd=str(tmp_path),
+    )
+    assert not env_5_to_4._is_uniform_tics
+    s0, _ = env_5_to_4.get_state_and_info_from_day(0)
+    s1, _ = env_5_to_4.get_state_and_info_from_day(1)
+    assert s0.shape == (7, 5)
+    assert s1.shape == (6, 4)
+
+
+def test_float32_simplex_actions_not_corrupted_by_softmax(tmp_path):
+    dates = pd.date_range("2020-01-02", periods=3, freq="B")
+    cov = np.eye(3, dtype=np.float64) * 0.01
+    # Day 0 -> Day 1 returns: +10%, +20%, +30%
+    df = pd.DataFrame(
+        {
+            "time": np.repeat(dates.to_numpy(), 3),
+            "tic": ["AAPL", "MSFT", "NVDA"] * 3,
+            "close": [100.0, 100.0, 100.0, 110.0, 120.0, 130.0, 121.0, 144.0, 169.0],
+            "ind_0": [1.0, 2.0, 3.0] * 3,
+            "cov_list": [cov] * 9,
+        }
+    )
+
+    # Case 1: float32 [0.1, 0.2, 0.7] (float64 sum is 0.9999999925... != 1.0)
+    # Exact portfolio return = 0.1*0.1 + 0.2*0.2 + 0.7*0.3 = 0.26 (softmax would distort)
+    env1 = StockPortfolioEnv(
+        df=df,
+        stock_dim=3,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=3,
+        tech_indicator_list=["ind_0"],
+        cwd=str(tmp_path),
+    )
+    env1.reset()
+    act1 = np.array([0.1, 0.2, 0.7], dtype=np.float32)
+    env1.step(act1)
+    np.testing.assert_allclose(
+        env1.actions_memory[-1], np.array([0.1, 0.2, 0.7]), rtol=1e-6, atol=1e-6
+    )
+    assert np.isclose(env1.portfolio_value, 1.26e6, rtol=1e-6, atol=1e-6)
+
+    # Case 2: uniform float32 simplex np.ones(3, dtype=np.float32) / 3.0
+    env2 = StockPortfolioEnv(
+        df=df,
+        stock_dim=3,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=3,
+        tech_indicator_list=["ind_0"],
+        cwd=str(tmp_path),
+    )
+    env2.reset()
+    act2 = np.ones(3, dtype=np.float32) / np.float32(3.0)
+    env2.step(act2)
+    np.testing.assert_allclose(
+        env2.actions_memory[-1], np.full(3, 1.0 / 3.0), rtol=1e-6, atol=1e-6
+    )
+    assert np.isclose(env2.portfolio_value, 1.2e6, rtol=1e-6, atol=1e-6)
+
+
+def test_non_identity_cov_list_permutation_and_negative_day_index(tmp_path):
+    dates = pd.date_range("2020-01-02", periods=2, freq="B")
+    # Day 0 rows are in order [MSFT, NVDA, AAPL] with tagged symmetric cov matrix:
+    # index 0=MSFT (0.04), index 1=NVDA (0.06), index 2=AAPL (0.09)
+    cov_d0_orig = np.array(
+        [
+            [0.04, 0.01, 0.02],
+            [0.01, 0.06, 0.03],
+            [0.02, 0.03, 0.09],
+        ],
+        dtype=np.float64,
+    )
+    # Day 1 rows are in order [AAPL, MSFT, NVDA]
+    cov_d1_orig = np.array(
+        [
+            [0.09, 0.02, 0.03],
+            [0.02, 0.04, 0.01],
+            [0.03, 0.01, 0.06],
+        ],
+        dtype=np.float64,
+    )
+    # Canonical alphabetical order is [AAPL, MSFT, NVDA]:
+    # Day 0 permutation of [MSFT(1), NVDA(2), AAPL(0)] -> [AAPL, MSFT, NVDA] is perm=[2, 0, 1]
+    perm_d0 = [2, 0, 1]
+    expected_cov_d0 = cov_d0_orig[np.ix_(perm_d0, perm_d0)]
+
+    df = pd.DataFrame(
+        {
+            "time": [dates[0]] * 3 + [dates[1]] * 3,
+            "tic": ["MSFT", "NVDA", "AAPL", "AAPL", "MSFT", "NVDA"],
+            "close": [200.0, 300.0, 100.0, 110.0, 220.0, 330.0],
+            "ind_0": [20.0, 30.0, 10.0, 11.0, 22.0, 33.0],
+            "cov_list": [cov_d0_orig] * 3 + [cov_d1_orig] * 3,
+        }
+    )
+
+    env = StockPortfolioEnv(
+        df=df,
+        stock_dim=3,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=3,
+        tech_indicator_list=["ind_0"],
+        cwd=str(tmp_path),
+    )
+    state0, _ = env.reset()
+    assert list(env.data.tic.values) == ["AAPL", "MSFT", "NVDA"]
+    np.testing.assert_allclose(state0[:3], expected_cov_d0)
+    np.testing.assert_allclose(state0[3], [10.0, 20.0, 30.0])
+
+    # Negative index get_state_and_info_from_day(-1) must return the last day's state/data
+    state_last, info_last = env.get_state_and_info_from_day(-1)
+    state_d1, info_d1 = env.get_state_and_info_from_day(1)
+    np.testing.assert_allclose(state_last, state_d1)
+    np.testing.assert_allclose(state_last[:3], cov_d1_orig)
+    assert len(env.data) == 3
+    assert list(env.data.tic.values) == ["AAPL", "MSFT", "NVDA"]
+    assert len(info_last["data"]) == len(info_d1["data"]) == 6
+
+    state_first, _ = env.get_state_and_info_from_day(-2)
+    np.testing.assert_allclose(state_first, state0)
+
+
+def test_post_init_df_mutation_isolated_and_edge_cases(tmp_path):
+    # 1. Mutating caller's df after init (already_aligned=True) must NOT corrupt internal panel
+    df = _make_portfolio_df(T=5, N=3, K=2, seed=29)
+    df_orig = df.copy(deep=True)
+    env = StockPortfolioEnv(
+        df=df,
+        stock_dim=3,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=3,
+        tech_indicator_list=["ind_0", "ind_1"],
+        cwd=str(tmp_path),
+    )
+    s0_before, _ = env.reset()
+    df["close"] = -999999.0
+    df["ind_0"] = -999999.0
+    df["tic"] = "CORRUPTED"
+
+    s0_after, _ = env.reset()
+    np.testing.assert_allclose(s0_after, s0_before)
+    env.step(np.ones(3) / 3.0)
+    ref_d1 = _reference_state(df_orig, env.sorted_times[1], ["ind_0", "ind_1"])
+    np.testing.assert_allclose(env.state, ref_d1)
+
+    # 2. Unequal per-day row counts ([0, 0, 0, 1] with n_days=2, n_tics=2) must sort properly
+    dates = pd.date_range("2020-01-02", periods=2, freq="B")
+    cov3 = np.eye(3, dtype=np.float64) * 0.01
+    cov1 = np.eye(1, dtype=np.float64) * 0.01
+    df_unequal = pd.DataFrame(
+        {
+            "time": [dates[0], dates[0], dates[0], dates[1]],
+            "tic": ["AAPL", "MSFT", "AAPL", "MSFT"],
+            "close": [100.0, 200.0, 101.0, 210.0],
+            "ind_0": [1.0, 2.0, 3.0, 4.0],
+            "cov_list": [cov3, cov3, cov3, cov1],
+        }
+    )
+    env_unequal = StockPortfolioEnv(
+        df=df_unequal,
+        stock_dim=2,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=2,
+        tech_indicator_list=["ind_0"],
+        cwd=str(tmp_path),
+    )
+    assert not env_unequal._is_uniform_tics
+    assert list(env_unequal._time_offsets) == [0, 3, 4]
+    env_unequal.reset()
+    assert len(env_unequal.data) == 3
+    assert list(env_unequal.data.tic.values) == ["AAPL", "AAPL", "MSFT"]
+    np.testing.assert_allclose(env_unequal.state[3], [1.0, 3.0, 2.0])
+
+    # 3. Missing NaT/NaN keys rejected explicitly
+    df_nat = _make_portfolio_df(T=2, N=2, K=1, seed=2)
+    df_nat.loc[0, "time"] = pd.NaT
+    with pytest.raises(ValueError, match="time"):
+        StockPortfolioEnv(
+            df=df_nat,
+            stock_dim=2,
+            hmax=100,
+            initial_amount=1e6,
+            transaction_cost_pct=0.001,
+            reward_scaling=1e-4,
+            state_space=2,
+            action_space=2,
+            tech_indicator_list=["ind_0"],
+            cwd=str(tmp_path),
+        )
+
+    df_nan_tic = _make_portfolio_df(T=2, N=2, K=1, seed=2)
+    df_nan_tic.loc[0, "tic"] = np.nan
+    with pytest.raises(ValueError, match="tic"):
+        StockPortfolioEnv(
+            df=df_nan_tic,
+            stock_dim=2,
+            hmax=100,
+            initial_amount=1e6,
+            transaction_cost_pct=0.001,
+            reward_scaling=1e-4,
+            state_space=2,
+            action_space=2,
+            tech_indicator_list=["ind_0"],
+            cwd=str(tmp_path),
+        )
