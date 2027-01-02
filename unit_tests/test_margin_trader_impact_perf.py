@@ -321,3 +321,162 @@ def test_non_finite_inputs_and_custom_impact_model_fallback():
     assert np.all(np.isfinite(next_obs))
     assert np.isfinite(reward)
     assert info["trades"] == []
+
+
+def test_sell_only_short_only_step_batch_matches_single():
+    prices = np.full((5, 3), 100.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e6)
+    actions_seq = [
+        np.array([-1.0, -0.5, 0.0], dtype=np.float32),
+        np.array([0.0, -1.0, -0.8], dtype=np.float32),
+        np.array([-0.5, 0.0, 0.0], dtype=np.float32),
+    ]
+
+    env_b = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e6,
+        max_stock_pct=0.1,
+        impact_model=SqrtImpactModel(),
+    )
+    env_r = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e6,
+        max_stock_pct=0.1,
+        impact_model=SqrtImpactModel(),
+    )
+    s_b, _ = env_b.reset()
+    s_r, _ = env_r.reset()
+    np.testing.assert_allclose(s_b, s_r, atol=1e-6)
+
+    for act in actions_seq:
+        env_r._can_preview_batch = False
+        s_b, r_b, _, _, i_b = env_b.step(act)
+        s_r, r_r, _, _, i_r = env_r.step(act)
+        assert any(t["side"] == "short" for t in i_b["trades"])
+        assert r_b == pytest.approx(r_r, rel=1e-9, abs=1e-9)
+        np.testing.assert_allclose(s_b, s_r, rtol=1e-5, atol=1e-5)
+        assert i_b["total_sell_value"] == pytest.approx(
+            i_r["total_sell_value"], rel=1e-9
+        )
+
+
+def test_partial_margin_adjust_preserves_larger_long_and_short_positions():
+    prices = np.full((4, 3), 100.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.01, volume=1e6)
+
+    # 1) Partial long liquidation: day-1 long_mv = 2000 + 9500 + 18000 = 29,500,
+    #    loan = 15,000 -> long_equity = 14,500 -> shortfall = 500 (< $2,000 STK0),
+    #    so larger holdings STK1 (100) and STK2 (200) must remain untouched.
+    env_l = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e5,
+        max_stock_pct=0.5,
+        impact_model=BaselineImpactModel(basis_points=10),
+        initial_margin_state={
+            "long_cash": 0.0,
+            "loan": 15_000.0,
+            "long_equity": 17_000.0,
+            "short_limit": 10_000.0,
+            "short_credit": 20_000.0,
+            "short_equity": 10_000.0,
+            "stocks": np.array([20.0, 100.0, 200.0], dtype=np.float64),
+        },
+    )
+    env_l.reset(options={"reset_impact_model": True})
+    env_l._prices_f64[1] = np.array([100.0, 95.0, 90.0], dtype=np.float64)
+    env_l._margin_adjust_long(
+        env_l._prices_f64[1],
+        env_l._vol_f64[1],
+        env_l._volume_f64[1],
+    )
+    assert env_l.stocks[0] == pytest.approx(0.0)
+    assert env_l.stocks[1] == pytest.approx(100.0)
+    assert env_l.stocks[2] == pytest.approx(200.0)
+
+    # 2) Partial short cover: smallest short STK0 ($2,000) covers a $1,500 shortfall,
+    #    leaving larger shorts STK1 (-100) and STK2 (-200) untouched.
+    env_s = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e5,
+        max_stock_pct=0.5,
+        impact_model=BaselineImpactModel(basis_points=10),
+        initial_margin_state={
+            "long_cash": 10_000.0,
+            "loan": 10_000.0,
+            "long_equity": 10_000.0,
+            "short_limit": 0.0,
+            "short_credit": 31_500.0,
+            "short_equity": 1_500.0,
+            "stocks": np.array([-20.0, -100.0, -200.0], dtype=np.float64),
+        },
+    )
+    env_s.reset(options={"reset_impact_model": True})
+    env_s._margin_adjust_short(
+        env_s._prices_f64[1],
+        env_s._vol_f64[1],
+        env_s._volume_f64[1],
+    )
+    assert env_s.stocks[0] == pytest.approx(0.0)
+    assert env_s.stocks[1] == pytest.approx(-100.0)
+    assert env_s.stocks[2] == pytest.approx(-200.0)
+
+
+def test_ow_mixed_zero_volume_batch_no_index_error_or_zero_key_pollution():
+    prices = np.full((4, 4), 100.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.05, volume=1e6)
+    # Mix positive and zero/NaN volumes on days 0 and 1 in the same batched step
+    for day in (0, 1):
+        cfg["volume_array"][day, 1] = 0.0
+        cfg["volume_array"][day, 3] = np.nan
+
+    model = OWImpactModel()
+    env = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e6,
+        max_stock_pct=0.1,
+        impact_model=model,
+        initial_stocks=np.array([100.0, 100.0, 100.0, 100.0], dtype=np.float64),
+    )
+    env.reset()
+
+    # Step 1: sell half of long holdings (Phase 1a sell_long with mixed zero/NaN volumes)
+    _, _, _, _, info_sell = env.step(
+        np.array([-0.5, -0.5, -0.5, -0.5], dtype=np.float32)
+    )
+    assert [t["side"] for t in info_sell["trades"]] == ["sell"] * 4
+    assert "STK0" in model._perm_state
+    assert "STK2" in model._perm_state
+    # Zero/NaN-volume stocks STK1 and STK3 must not pollute _perm_state or _transient_states
+    assert "STK1" not in model._perm_state
+    assert "STK3" not in model._perm_state
+    assert "STK1" not in model._transient_states
+    assert "STK3" not in model._transient_states
+
+    # Step 2: buy back long holdings (Phase 2b buy_long with mixed zero/NaN volumes)
+    _, _, _, _, info_buy = env.step(np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32))
+    assert [t["side"] for t in info_buy["trades"]] == ["buy"] * 4
+    assert "STK1" not in model._perm_state
+    assert "STK3" not in model._perm_state
+    assert "STK1" not in model._transient_states
+    assert "STK3" not in model._transient_states
+
+
+def test_reset_preserves_spaces_and_negative_volatility_sanitized():
+    prices = np.full((4, 3), 100.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e5)
+    cfg["volatility_array"][1, 0] = -0.5
+    cfg["volatility_array"][1, 1] = np.nan
+
+    env = MarginTraderImpactEnv(
+        cfg,
+        initial_capital=1e5,
+        max_stock_pct=0.2,
+        impact_model=SqrtImpactModel(),
+    )
+    assert np.all(env._vol_f64 >= 0.0)
+    obs_space_id = id(env.observation_space)
+    act_space_id = id(env.action_space)
+    env.reset()
+    env.reset()
+    assert id(env.observation_space) == obs_space_id
+    assert id(env.action_space) == act_space_id

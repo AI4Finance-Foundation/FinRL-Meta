@@ -119,7 +119,7 @@ class MarginTraderImpactEnv(gym.Env):
             else np.where(valid_price, prices_f64, 0.0)
         )
 
-        valid_vol = np.isfinite(vol_f64)
+        valid_vol = np.isfinite(vol_f64) & (vol_f64 >= 0.0)
         self._all_finite_vol = bool(valid_vol.all())
         self._vol_f64 = (
             vol_f64 if self._all_finite_vol else np.where(valid_vol, vol_f64, 0.0)
@@ -161,19 +161,6 @@ class MarginTraderImpactEnv(gym.Env):
         self._symbol_indices: Optional[np.ndarray] = None
         self._bound_reset_gen: int = -1
         self._can_preview_batch: bool = False
-        self._refresh_impact_flags()
-        self._bind_impact_model()
-
-    def _refresh_impact_flags(self) -> None:
-        mtype = type(self.impact_model)
-        self._can_preview_batch = hasattr(
-            self.impact_model, "preview_trades_batch"
-        ) or mtype in (
-            SqrtImpactModel,
-            ACImpactModel,
-            OWImpactModel,
-            BaselineImpactModel,
-        )
 
         # State: [cash, loan, long_equity, limit, credit, short_equity,
         #         prices(N), holdings(N), perm_impact(N), cooldown(N), tech(T)]
@@ -187,6 +174,20 @@ class MarginTraderImpactEnv(gym.Env):
             low=-1, high=1, shape=(self.action_dim,), dtype=np.float32
         )
         self.max_step = max(self.price_array.shape[0] - 1, 0)
+
+        self._refresh_impact_flags()
+        self._bind_impact_model()
+
+    def _refresh_impact_flags(self) -> None:
+        mtype = type(self.impact_model)
+        self._can_preview_batch = bool(
+            getattr(self.impact_model, "_supports_vectorized_batch", False)
+        ) or mtype in (
+            SqrtImpactModel,
+            ACImpactModel,
+            OWImpactModel,
+            BaselineImpactModel,
+        )
 
     def _bind_impact_model(self) -> None:
         if hasattr(self.impact_model, "register_symbols"):
@@ -213,12 +214,17 @@ class MarginTraderImpactEnv(gym.Env):
         volatilities: np.ndarray,
         volumes: np.ndarray,
         commit: bool = True,
-    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
-        """Evaluate impact costs, permanent shifts, and optional OW transient state."""
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+        """Evaluate impact costs, permanent shifts, optional OW transient state, and validity mask.
+
+        All returned arrays have full length ``len(indices)`` (with ``valid_mask``
+        set to ``None`` when every entry is active) so callers can safely filter
+        by any execution mask without length mismatch or symbol misalignment.
+        """
         n = indices.size
         if n == 0:
             empty = np.empty(0, dtype=np.float64)
-            return empty, empty.copy(), None
+            return empty, empty.copy(), None, None
 
         model = self.impact_model
         mtype = type(model)
@@ -234,12 +240,12 @@ class MarginTraderImpactEnv(gym.Env):
                     for idx_v, sh_v in zip(indices.tolist(), shifts.tolist()):
                         sym = syms[idx_v]
                         perm_state[sym] += sh_v
-                return costs, shifts, None
+                return costs, shifts, None, None
             costs = np.zeros(n, dtype=np.float64)
             shifts = np.zeros(n, dtype=np.float64)
             valid = (volumes > 0.0) & (signed_shares != 0.0)
             if not valid.any():
-                return costs, shifts, None
+                return costs, shifts, None, valid
             abs_s = np.abs(signed_shares[valid])
             p_v = prices[valid]
             peak = (model.Y * volatilities[valid]) * np.sqrt(abs_s / volumes[valid])
@@ -252,7 +258,7 @@ class MarginTraderImpactEnv(gym.Env):
                 for idx_v, sh_v in zip(indices[valid].tolist(), s_v.tolist()):
                     sym = syms[idx_v]
                     perm_state[sym] += sh_v
-            return costs, shifts, None
+            return costs, shifts, None, valid
 
         if mtype is ACImpactModel:
             if volumes.min() > 0.0 and np.all(signed_shares != 0.0):
@@ -273,12 +279,12 @@ class MarginTraderImpactEnv(gym.Env):
                     for idx_v, sh_v in zip(indices.tolist(), shifts.tolist()):
                         sym = syms[idx_v]
                         perm_state[sym] += sh_v
-                return costs, shifts, None
+                return costs, shifts, None, None
             costs = np.zeros(n, dtype=np.float64)
             shifts = np.zeros(n, dtype=np.float64)
             valid = (volumes > 0.0) & (signed_shares != 0.0)
             if not valid.any():
-                return costs, shifts, None
+                return costs, shifts, None, valid
             ts_v = signed_shares[valid]
             abs_s = np.abs(ts_v)
             p_v = prices[valid]
@@ -299,15 +305,15 @@ class MarginTraderImpactEnv(gym.Env):
                 for idx_v, sh_v in zip(indices[valid].tolist(), s_v.tolist()):
                     sym = syms[idx_v]
                     perm_state[sym] += sh_v
-            return costs, shifts, None
+            return costs, shifts, None, valid
 
         if mtype is OWImpactModel:
             costs = np.zeros(n, dtype=np.float64)
             shifts = np.zeros(n, dtype=np.float64)
-            all_valid = volumes.min() > 0.0 and np.all(signed_shares != 0.0)
+            all_valid = bool(volumes.min() > 0.0 and np.all(signed_shares != 0.0))
             valid = None if all_valid else ((volumes > 0.0) & (signed_shares != 0.0))
             if not all_valid and not valid.any():
-                return costs, shifts, None
+                return costs, shifts, np.zeros(n, dtype=np.float64), valid
             ts_v = signed_shares if all_valid else signed_shares[valid]
             p_v = prices if all_valid else prices[valid]
             sig_v = volatilities if all_valid else volatilities[valid]
@@ -322,7 +328,7 @@ class MarginTraderImpactEnv(gym.Env):
             t_state = model._transient_states
             syms = self.stock_symbols
             prev_tr = np.fromiter(
-                (t_state[syms[i]] for i in v_idx.tolist()),
+                (t_state.get(syms[i], 0.0) for i in v_idx.tolist()),
                 dtype=np.float64,
                 count=v_idx.size,
             )
@@ -332,41 +338,53 @@ class MarginTraderImpactEnv(gym.Env):
                 + ((1.0 - model.perm_fraction) * inst) * notional
                 + decayed_tr * notional
             )
-            new_tr = decayed_tr + inst
+            tr_v = decayed_tr + inst
             if all_valid:
                 shifts = s_v
                 costs = c_v
+                new_tr = tr_v
             else:
                 shifts[valid] = s_v
                 costs[valid] = c_v
+                new_tr = np.zeros(n, dtype=np.float64)
+                new_tr[valid] = tr_v
             if commit:
                 perm_state = model._perm_state
-                for idx_v, sh_v, tr_v in zip(
-                    v_idx.tolist(), s_v.tolist(), new_tr.tolist()
+                for idx_v, sh_v, new_tr_v in zip(
+                    v_idx.tolist(), s_v.tolist(), tr_v.tolist()
                 ):
                     sym = syms[idx_v]
-                    t_state[sym] = tr_v
+                    t_state[sym] = new_tr_v
                     perm_state[sym] += sh_v
-                return costs, shifts, None
-            return costs, shifts, new_tr
+                return costs, shifts, None, valid
+            return costs, shifts, new_tr, valid
 
         if mtype is BaselineImpactModel:
             costs = (model.fee_rate * np.abs(signed_shares)) * prices
-            return costs, np.zeros(n, dtype=np.float64), None
+            return costs, np.zeros(n, dtype=np.float64), None, None
 
         costs, shifts = self._batch_impact_eval(
             indices, signed_shares, prices, volatilities, volumes, commit=commit
         )
-        return costs, shifts, None
+        return costs, shifts, None, None
 
     def _commit_batch_shifts(
         self,
         indices: np.ndarray,
         shifts: np.ndarray,
         ow_new_transient: Optional[np.ndarray] = None,
+        valid_mask: Optional[np.ndarray] = None,
     ) -> None:
         if indices.size == 0:
             return
+        if valid_mask is not None:
+            if not valid_mask.any():
+                return
+            indices = indices[valid_mask]
+            shifts = shifts[valid_mask]
+            if ow_new_transient is not None:
+                ow_new_transient = ow_new_transient[valid_mask]
+
         model = self.impact_model
         mtype = type(model)
         if mtype is BaselineImpactModel:
@@ -450,7 +468,7 @@ class MarginTraderImpactEnv(gym.Env):
 
         mtype = type(model)
         if mtype in (SqrtImpactModel, ACImpactModel, OWImpactModel):
-            costs, shifts, _ = self._batch_impact_eval_with_state(
+            costs, shifts, _, _ = self._batch_impact_eval_with_state(
                 indices, signed_shares, prices, volatilities, volumes, commit=commit
             )
             return costs, shifts
@@ -848,19 +866,21 @@ class MarginTraderImpactEnv(gym.Env):
                 sl_v = volatility[sl_idx]
                 sl_vol = volume[sl_idx]
 
-                sl_costs, sl_shifts, sl_tr = self._batch_impact_eval_with_state(
-                    sl_idx,
-                    (-sl_sh).astype(np.float64),
-                    sl_p,
-                    sl_v,
-                    sl_vol,
-                    commit=False,
+                sl_costs, sl_shifts, sl_tr, sl_valid = (
+                    self._batch_impact_eval_with_state(
+                        sl_idx,
+                        (-sl_sh).astype(np.float64),
+                        sl_p,
+                        sl_v,
+                        sl_vol,
+                        commit=False,
+                    )
                 )
                 sl_notionals = sl_sh * sl_p
                 sl_proceeds = sl_notionals - sl_costs
                 ok_sl = sl_proceeds > 0.0
                 if ok_sl.all():
-                    self._commit_batch_shifts(sl_idx, sl_shifts, sl_tr)
+                    self._commit_batch_shifts(sl_idx, sl_shifts, sl_tr, sl_valid)
                     exec_idx, exec_sh, exec_p, exec_vol = sl_idx, sl_sh, sl_p, sl_vol
                     exec_not, exec_cost = sl_notionals, sl_costs
                 elif ok_sl.any():
@@ -874,6 +894,7 @@ class MarginTraderImpactEnv(gym.Env):
                         exec_idx,
                         sl_shifts[ok_sl],
                         sl_tr[ok_sl] if sl_tr is not None else None,
+                        sl_valid[ok_sl] if sl_valid is not None else None,
                     )
                 else:
                     exec_idx = np.empty(0, dtype=np.intp)
@@ -982,8 +1003,10 @@ class MarginTraderImpactEnv(gym.Env):
                     )
                 )
         else:
-            open_short_sh = np.empty(0, dtype=np.int64)
             buy_long_sh = np.empty(0, dtype=np.int64)
+
+        if sell_idx.size == 0:
+            open_short_sh = np.empty(0, dtype=np.int64)
 
         # Phase 2a: batch open_short (pre-action short maintenance warning gate)
         if sell_idx.size > 0:
@@ -1089,14 +1112,17 @@ class MarginTraderImpactEnv(gym.Env):
                     total_not = float(bl_notionals.sum())
                     exec_shifts: Optional[np.ndarray] = None
                     exec_tr: Optional[np.ndarray] = None
+                    exec_valid: Optional[np.ndarray] = None
                     if total_not <= self.long_cash:
-                        bl_costs, bl_shifts, bl_tr = self._batch_impact_eval_with_state(
-                            bl_idx,
-                            bl_sh.astype(np.float64),
-                            bl_p,
-                            bl_v,
-                            bl_vol,
-                            commit=False,
+                        bl_costs, bl_shifts, bl_tr, bl_valid = (
+                            self._batch_impact_eval_with_state(
+                                bl_idx,
+                                bl_sh.astype(np.float64),
+                                bl_p,
+                                bl_v,
+                                bl_vol,
+                                commit=False,
+                            )
                         )
                         if total_not + float(bl_costs.sum()) <= self.long_cash:
                             exec_idx, exec_sh, exec_p, exec_vol = (
@@ -1106,7 +1132,11 @@ class MarginTraderImpactEnv(gym.Env):
                                 bl_vol,
                             )
                             exec_not, exec_cost = bl_notionals, bl_costs
-                            exec_shifts, exec_tr = bl_shifts, bl_tr
+                            exec_shifts, exec_tr, exec_valid = (
+                                bl_shifts,
+                                bl_tr,
+                                bl_valid,
+                            )
                         else:
                             scale = self.long_cash / (total_not + float(bl_costs.sum()))
                             scaled = np.floor(bl_sh * scale).astype(np.int64)
@@ -1116,16 +1146,19 @@ class MarginTraderImpactEnv(gym.Env):
                             exec_p = bl_p[keep]
                             exec_vol = bl_vol[keep]
                             exec_not = exec_sh * exec_p
-                            exec_cost, exec_shifts, exec_tr = (
-                                self._batch_impact_eval_with_state(
-                                    exec_idx,
-                                    exec_sh.astype(np.float64),
-                                    exec_p,
-                                    volatility[exec_idx],
-                                    exec_vol,
-                                    commit=False,
+                            if exec_idx.size > 0:
+                                exec_cost, exec_shifts, exec_tr, exec_valid = (
+                                    self._batch_impact_eval_with_state(
+                                        exec_idx,
+                                        exec_sh.astype(np.float64),
+                                        exec_p,
+                                        volatility[exec_idx],
+                                        exec_vol,
+                                        commit=False,
+                                    )
                                 )
-                            )
+                            else:
+                                exec_cost = np.empty(0, dtype=np.float64)
                     else:
                         scale = self.long_cash / total_not
                         scaled = np.floor(bl_sh * scale).astype(np.int64)
@@ -1136,7 +1169,7 @@ class MarginTraderImpactEnv(gym.Env):
                         exec_vol = bl_vol[keep]
                         exec_not = exec_sh * exec_p
                         if exec_idx.size > 0:
-                            exec_cost, exec_shifts, exec_tr = (
+                            exec_cost, exec_shifts, exec_tr, exec_valid = (
                                 self._batch_impact_eval_with_state(
                                     exec_idx,
                                     exec_sh.astype(np.float64),
@@ -1157,7 +1190,7 @@ class MarginTraderImpactEnv(gym.Env):
                                 exec_vol = exec_vol[keep2]
                                 exec_not = exec_sh * exec_p
                                 if exec_idx.size > 0:
-                                    exec_cost, exec_shifts, exec_tr = (
+                                    exec_cost, exec_shifts, exec_tr, exec_valid = (
                                         self._batch_impact_eval_with_state(
                                             exec_idx,
                                             exec_sh.astype(np.float64),
@@ -1167,6 +1200,8 @@ class MarginTraderImpactEnv(gym.Env):
                                             commit=False,
                                         )
                                     )
+                                else:
+                                    exec_cost = np.empty(0, dtype=np.float64)
                         else:
                             exec_cost = np.empty(0, dtype=np.float64)
 
@@ -1174,7 +1209,9 @@ class MarginTraderImpactEnv(gym.Env):
                         not_sum = float(exec_not.sum())
                         c_sum = float(exec_cost.sum())
                         if not_sum + c_sum <= self.long_cash:
-                            self._commit_batch_shifts(exec_idx, exec_shifts, exec_tr)
+                            self._commit_batch_shifts(
+                                exec_idx, exec_shifts, exec_tr, exec_valid
+                            )
                             self.long_cash -= not_sum + c_sum
                             self.long_equity -= c_sum
                             self.stocks[exec_idx] += exec_sh
@@ -1278,12 +1315,16 @@ class MarginTraderImpactEnv(gym.Env):
     def _rollback_single_impact(
         self,
         symbol: str,
+        was_in_perm: bool,
         prev_perm: float,
         has_transient: bool,
         prev_transient: Optional[float],
     ) -> None:
         if hasattr(self.impact_model, "_perm_state"):
-            self.impact_model._perm_state[symbol] = prev_perm
+            if was_in_perm:
+                self.impact_model._perm_state[symbol] = prev_perm
+            else:
+                self.impact_model._perm_state.pop(symbol, None)
         if has_transient:
             if prev_transient is None:
                 self.impact_model._transient_states.pop(symbol, None)
@@ -1317,7 +1358,7 @@ class MarginTraderImpactEnv(gym.Env):
             return 0.0, 0.0
 
         symbol = self.stock_symbols[i]
-        if hasattr(self.impact_model, "preview_trades_batch"):
+        if self._can_preview_batch:
             idx_arr = np.array([i], dtype=np.intp)
             sh_arr = np.array([float(shares)], dtype=np.float64)
             p_arr = np.array([p_i], dtype=np.float64)
@@ -1332,6 +1373,8 @@ class MarginTraderImpactEnv(gym.Env):
                 return 0.0, 0.0
             self._batch_impact_eval(idx_arr, sh_arr, p_arr, v_arr, vol_arr, commit=True)
         else:
+            has_perm = hasattr(self.impact_model, "_perm_state")
+            was_in_perm = symbol in self.impact_model._perm_state if has_perm else False
             prev_perm = self.impact_model.get_perm_state(symbol)
             has_transient = hasattr(self.impact_model, "_transient_states")
             prev_transient = (
@@ -1346,7 +1389,7 @@ class MarginTraderImpactEnv(gym.Env):
             notional = shares * p_i
             if notional + impact_cost > self.long_cash:
                 self._rollback_single_impact(
-                    symbol, prev_perm, has_transient, prev_transient
+                    symbol, was_in_perm, prev_perm, has_transient, prev_transient
                 )
                 return 0.0, 0.0
 
@@ -1371,7 +1414,7 @@ class MarginTraderImpactEnv(gym.Env):
 
         symbol = self.stock_symbols[i]
         notional = shares * p_i
-        if hasattr(self.impact_model, "preview_trades_batch"):
+        if self._can_preview_batch:
             idx_arr = np.array([i], dtype=np.intp)
             sh_arr = np.array([float(-shares)], dtype=np.float64)
             p_arr = np.array([p_i], dtype=np.float64)
@@ -1385,6 +1428,8 @@ class MarginTraderImpactEnv(gym.Env):
                 return 0.0, 0.0
             self._batch_impact_eval(idx_arr, sh_arr, p_arr, v_arr, vol_arr, commit=True)
         else:
+            has_perm = hasattr(self.impact_model, "_perm_state")
+            was_in_perm = symbol in self.impact_model._perm_state if has_perm else False
             prev_perm = self.impact_model.get_perm_state(symbol)
             has_transient = hasattr(self.impact_model, "_transient_states")
             prev_transient = (
@@ -1398,7 +1443,7 @@ class MarginTraderImpactEnv(gym.Env):
             impact_cost = float(impact.cost)
             if notional - impact_cost <= 0.0:
                 self._rollback_single_impact(
-                    symbol, prev_perm, has_transient, prev_transient
+                    symbol, was_in_perm, prev_perm, has_transient, prev_transient
                 )
                 return 0.0, 0.0
 
@@ -1547,13 +1592,27 @@ class MarginTraderImpactEnv(gym.Env):
                         liq_not = sell_sh * o_p
                         ok = (o_p > 0.0) & (liq_not - liq_costs > 0.0)
                         if ok.any():
-                            e_idx = ordered[ok]
-                            e_sh = sell_sh[ok]
-                            e_p = o_p[ok]
-                            e_v = o_v[ok]
-                            e_vol = o_vol[ok]
-                            e_not = liq_not[ok]
-                            e_cost = liq_costs[ok]
+                            cand_idx = ordered[ok]
+                            cand_sh = sell_sh[ok]
+                            cand_p = o_p[ok]
+                            cand_v = o_v[ok]
+                            cand_vol = o_vol[ok]
+                            cand_not = liq_not[ok]
+                            cand_cost = liq_costs[ok]
+                            cand_proc = cand_not - cand_cost
+
+                            # Liquidate smallest-first only until proceeds cover remaining
+                            cum_proc = np.cumsum(cand_proc)
+                            k_need = min(
+                                int(np.searchsorted(cum_proc, remaining, side="left"))
+                                + 1,
+                                cand_idx.size,
+                            )
+                            e_idx = cand_idx[:k_need]
+                            e_sh = cand_sh[:k_need]
+                            e_p = cand_p[:k_need]
+                            e_v = cand_v[:k_need]
+                            e_vol = cand_vol[:k_need]
                             self._batch_impact_eval(
                                 e_idx,
                                 (-e_sh).astype(np.float64),
@@ -1562,15 +1621,22 @@ class MarginTraderImpactEnv(gym.Env):
                                 e_vol,
                                 commit=True,
                             )
-                            self.long_cash += float((e_not - e_cost).sum())
-                            self.long_equity -= float(e_cost.sum())
+                            self.long_cash += float(cand_proc[:k_need].sum())
+                            self.long_equity -= float(cand_cost[:k_need].sum())
                             self.stocks[e_idx] -= e_sh
                     else:
+                        proceeds_accum = 0.0
                         for idx in ordered:
                             n_sell = int(self.stocks[idx])
                             if n_sell <= 0:
                                 continue
+                            before_cash = float(self.long_cash)
                             self._sell_long(int(idx), n_sell, price, volatility, volume)
+                            delta = float(self.long_cash) - before_cash
+                            if delta > 0.0:
+                                proceeds_accum += delta
+                                if proceeds_accum >= remaining:
+                                    break
 
                 repay_from_liq = min(remaining, max(float(self.long_cash), 0.0))
                 self.long_cash -= repay_from_liq
@@ -1592,8 +1658,9 @@ class MarginTraderImpactEnv(gym.Env):
         target k * equity.
         Scenario 1 — profit: increase limit and credit.
         Scenario 2 — loss:  reduce limit/credit, or cover from smallest first,
-        reducing credit strictly in lockstep with retired limit so equity
-        accounting remains conserved even in underwater/deficit liquidations.
+        stopping as soon as released limit satisfies the shortfall, and reducing
+        credit strictly in lockstep with retired limit so equity accounting
+        remains conserved even in underwater/deficit liquidations.
         """
         self._update_equities(price)
         adjusted = price + self._get_perm_impact()
@@ -1629,25 +1696,37 @@ class MarginTraderImpactEnv(gym.Env):
                     cover_sh = (-self.stocks[ordered]).astype(np.int64)
                     pos_mask = (cover_sh > 0) & (price[ordered] > 0.0)
                     if pos_mask.any():
-                        c_idx = ordered[pos_mask]
-                        c_sh = cover_sh[pos_mask]
-                        c_p = price[c_idx]
-                        c_v = volatility[c_idx]
-                        c_vol = volume[c_idx]
-                        c_costs, _ = self._batch_impact_eval(
-                            c_idx,
-                            c_sh.astype(np.float64),
-                            c_p,
-                            c_v,
-                            c_vol,
+                        cand_idx = ordered[pos_mask]
+                        cand_sh = cover_sh[pos_mask]
+                        cand_p = price[cand_idx]
+                        cand_v = volatility[cand_idx]
+                        cand_vol = volume[cand_idx]
+
+                        # Cover smallest-first only until released limit covers remaining
+                        cum_not = np.cumsum(cand_sh * cand_p)
+                        k_need = min(
+                            int(np.searchsorted(cum_not, remaining, side="left")) + 1,
+                            cand_idx.size,
+                        )
+                        e_idx = cand_idx[:k_need]
+                        e_sh = cand_sh[:k_need]
+                        e_p = cand_p[:k_need]
+                        e_v = cand_v[:k_need]
+                        e_vol = cand_vol[:k_need]
+                        e_costs, _ = self._batch_impact_eval(
+                            e_idx,
+                            e_sh.astype(np.float64),
+                            e_p,
+                            e_v,
+                            e_vol,
                             commit=True,
                         )
-                        c_not = c_sh * c_p
-                        self.short_limit += float(c_not.sum())
-                        c_sum = float(c_costs.sum())
-                        self.short_credit -= c_sum
-                        self.short_equity -= c_sum
-                        self.stocks[c_idx] += c_sh
+                        e_not = e_sh * e_p
+                        self.short_limit += float(e_not.sum())
+                        e_sum = float(e_costs.sum())
+                        self.short_credit -= e_sum
+                        self.short_equity -= e_sum
+                        self.stocks[e_idx] += e_sh
 
                 repay_from_cover = min(remaining, max(float(self.short_limit), 0.0))
                 self.short_limit -= repay_from_cover
