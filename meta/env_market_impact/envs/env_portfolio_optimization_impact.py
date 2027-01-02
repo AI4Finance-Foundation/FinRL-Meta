@@ -369,6 +369,17 @@ class PortfolioOptimizationImpactEnv(gym.Env):
                 hi_cand = mid_cand
 
         if not best_shares.any():
+            # Guard against float rounding when s_guess is 1 ULP below 1.0
+            committed, final_costs, _ = self.impact_model.try_apply_trades_batch(
+                buy_shares.astype(np.float64),
+                buy_prices,
+                buy_vols,
+                buy_volumes,
+                buy_sym_idx,
+                avail_cash,
+            )
+            if committed:
+                return buy_shares.copy(), final_costs
             return np.zeros_like(buy_shares), np.zeros(
                 buy_shares.shape[0], dtype=np.float64
             )
