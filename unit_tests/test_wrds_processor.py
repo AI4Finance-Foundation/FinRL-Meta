@@ -315,6 +315,66 @@ def test_clean_data_tz_aware_dst_and_microsecond_resolution():
     assert pd.Timestamp("2021-01-04 16:00:00") not in set(out_us["time"])
     assert np.allclose(out_us["close"].to_numpy(), [10.2, 12.2])
 
+    # Fractional 16:00:00.500000 must be retained while 16:00:00.000000 is dropped
+    # for both datetime64[us] and tz-aware series.
+    times_us_frac = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2021-01-04 15:59:00"),
+            pd.Timestamp("2021-01-04 16:00:00"),
+            pd.Timestamp("2021-01-04 16:00:00.500000"),
+            pd.Timestamp("2021-01-04 16:01:00"),
+        ]
+    ).astype("datetime64[us]")
+    df_us_frac = pd.DataFrame(
+        {
+            "time": times_us_frac,
+            "open": [10.0, 99.0, 11.0, 12.0],
+            "high": [10.5, 99.5, 11.5, 12.5],
+            "low": [9.5, 98.5, 10.5, 11.5],
+            "close": [10.2, 99.2, 11.2, 12.2],
+            "volume": [100.0, 50.0, 150.0, 200.0],
+            "tic": ["AAPL"] * 4,
+        }
+    )
+    proc.dataframe = df_us_frac
+    proc.clean_data()
+    out_us_frac = proc.dataframe
+    assert len(out_us_frac) == 3
+    assert pd.Timestamp("2021-01-04 16:00:00") not in set(out_us_frac["time"])
+    assert pd.Timestamp("2021-01-04 16:00:00.500000") in set(out_us_frac["time"])
+    assert np.allclose(out_us_frac["close"].to_numpy(), [10.2, 11.2, 12.2])
+
+    times_tz_frac = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2021-01-04 15:59:00", tz="America/New_York"),
+            pd.Timestamp("2021-01-04 16:00:00", tz="America/New_York"),
+            pd.Timestamp("2021-01-04 16:00:00.500000", tz="America/New_York"),
+            pd.Timestamp("2021-01-04 16:01:00", tz="America/New_York"),
+        ]
+    )
+    df_tz_frac = pd.DataFrame(
+        {
+            "time": times_tz_frac,
+            "open": [10.0, 99.0, 11.0, 12.0],
+            "high": [10.5, 99.5, 11.5, 12.5],
+            "low": [9.5, 98.5, 10.5, 11.5],
+            "close": [10.2, 99.2, 11.2, 12.2],
+            "volume": [100.0, 50.0, 150.0, 200.0],
+            "tic": ["AAPL"] * 4,
+        }
+    )
+    proc.dataframe = df_tz_frac
+    proc.clean_data()
+    out_tz_frac = proc.dataframe
+    assert len(out_tz_frac) == 3
+    assert pd.Timestamp("2021-01-04 16:00:00", tz="America/New_York") not in set(
+        out_tz_frac["time"]
+    )
+    assert pd.Timestamp("2021-01-04 16:00:00.500000", tz="America/New_York") in set(
+        out_tz_frac["time"]
+    )
+    assert np.allclose(out_tz_frac["close"].to_numpy(), [10.2, 11.2, 12.2])
+
 
 def test_clean_data_rejects_missing_time_or_ticker_keys():
     base = pd.DataFrame(

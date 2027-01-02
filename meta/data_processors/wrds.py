@@ -183,6 +183,7 @@ class Wrds(_Base):
                 (time_col.dt.hour == 16)
                 & (time_col.dt.minute == 0)
                 & (time_col.dt.second == 0)
+                & (time_col.dt.microsecond == 0)
                 & (time_col.dt.nanosecond == 0)
             )
         else:
