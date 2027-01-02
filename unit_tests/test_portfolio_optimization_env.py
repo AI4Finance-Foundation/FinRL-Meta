@@ -61,9 +61,10 @@ def _reference_window_state(env, time_index):
         )
         slices.append(tic_arr)
     state = np.stack(slices, axis=0).transpose((1, 0, 2))
-    pv = env._df_price_variation[env._df_price_variation[env._time_column] == end_time][
-        env._valuation_feature
-    ].to_numpy(dtype=np.float32)
+    pv = env._df_price_variation[
+        (env._df_price_variation[env._time_column] == end_time)
+        & (env._df_price_variation[env._tic_column].isin(env._tic_list))
+    ][env._valuation_feature].to_numpy(dtype=np.float32)
     pv = np.insert(pv, 0, 1.0)
     return state, pv, window_df
 
@@ -72,13 +73,6 @@ def test_rectangular_panel_matches_reference(tmp_path, monkeypatch):
     poe_cls = _import_poe(monkeypatch)
     df = _make_panel_df(T=25, N=6, F=3, seed=10)
     features = ["close", "high", "low"]
-    env = poe_cls(
-        df=df,
-        initial_amount=1e6,
-        time_window=5,
-        features=features,
-        cwd=str(tmp_path),
-    )
 
     for return_last_action in (False, True):
         env = poe_cls(
@@ -288,3 +282,220 @@ def test_immediate_terminal_step_and_gym_apis(tmp_path, monkeypatch):
         assert np.isfinite(reward)
         assert "price_variation" in info
     assert terminal is False
+
+
+def test_custom_normalize_drops_ticker_and_trailing_date(tmp_path, monkeypatch):
+    poe_cls = _import_poe(monkeypatch)
+    df = _make_panel_df(T=10, N=3, F=3, seed=77)
+
+    # 1. Custom normalize_df dropping a ticker: rectangular self._df but
+    #    _df_price_variation still contains the dropped ticker (indexer == -1).
+    def drop_tic0(d):
+        out = d[d["tic"] != "TIC0"].copy()
+        out[["close", "high", "low"]] = out[["close", "high", "low"]] / 100.0
+        return out
+
+    env_drop_tic = poe_cls(
+        df=df,
+        initial_amount=1e6,
+        normalize_df=drop_tic0,
+        time_window=3,
+        cwd=str(tmp_path),
+    )
+    assert env_drop_tic._is_rectangular
+    assert not env_drop_tic._price_variation_matrix.flags.writeable
+    # Cash column must remain 1.0 everywhere (never overwritten by dropped TIC0)
+    np.testing.assert_array_equal(
+        env_drop_tic._price_variation_matrix[:, 0],
+        np.ones(len(env_drop_tic._sorted_times), dtype=np.float32),
+    )
+
+    state = env_drop_tic.reset()
+    ref_state, ref_pv, _ = _reference_window_state(
+        env_drop_tic, env_drop_tic._time_index
+    )
+    np.testing.assert_allclose(state, ref_state, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        env_drop_tic._price_variation, ref_pv, rtol=1e-6, atol=1e-6
+    )
+
+    w = np.array([0.2, 0.4, 0.4], dtype=np.float32)
+    for _ in range(4):
+        obs, reward, done, info = env_drop_tic.step(w)
+        ref_state, ref_pv, _ = _reference_window_state(
+            env_drop_tic, env_drop_tic._time_index
+        )
+        assert not done
+        assert np.isfinite(reward)
+        np.testing.assert_allclose(obs, ref_state, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            info["price_variation"], ref_pv, rtol=1e-6, atol=1e-6
+        )
+
+    # 2. Custom normalize_df dropping the trailing date: pv_time_codes == -1 for
+    #    the dropped future date must NOT overwrite the last row of pv_matrix.
+    max_date = df["date"].max()
+
+    def drop_last_date(d):
+        out = d[d["date"] < max_date].copy()
+        out[["close", "high", "low"]] = out[["close", "high", "low"]] / 100.0
+        return out
+
+    env_drop_date = poe_cls(
+        df=df,
+        initial_amount=1e6,
+        normalize_df=drop_last_date,
+        time_window=3,
+        cwd=str(tmp_path),
+    )
+    assert env_drop_date._is_rectangular
+    assert len(env_drop_date._sorted_times) == 9
+
+    state = env_drop_date.reset()
+    w3 = np.array([0.1, 0.3, 0.3, 0.3], dtype=np.float32)
+    for step_idx in range(6):
+        if step_idx > 0:
+            state, _, _, info = env_drop_date.step(w3)
+            pv_cur = info["price_variation"]
+        else:
+            pv_cur = env_drop_date._price_variation
+        ref_state, ref_pv, _ = _reference_window_state(
+            env_drop_date, env_drop_date._time_index
+        )
+        np.testing.assert_allclose(state, ref_state, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(pv_cur, ref_pv, rtol=1e-6, atol=1e-6)
+
+    # Explicitly verify the final time step matches kept max_date, not dropped max_date
+    _, final_info = env_drop_date._get_state_and_info_from_time_index(8)
+    _, final_ref_pv, _ = _reference_window_state(env_drop_date, 8)
+    np.testing.assert_allclose(
+        final_info["price_variation"], final_ref_pv, rtol=1e-6, atol=1e-6
+    )
+    assert not np.array_equal(
+        final_info["price_variation"][1:],
+        env_drop_date._df_price_variation[
+            env_drop_date._df_price_variation["date"] == max_date
+        ]["close"]
+        .to_numpy(dtype=np.float32)
+        .ravel(),
+    )
+
+    # 3. Custom normalize_df adding an extra date cross-section not in price variation:
+    #    unmatched slots in rectangular pv_matrix initialize cleanly to 1.0.
+    def add_extra_date(d):
+        extra = d[d["date"] == max_date].copy()
+        extra["date"] = max_date + pd.Timedelta(days=1)
+        out = pd.concat([d, extra], ignore_index=True)
+        out[["close", "high", "low"]] = out[["close", "high", "low"]] / 100.0
+        return out
+
+    env_extra = poe_cls(
+        df=df,
+        initial_amount=1e6,
+        normalize_df=add_extra_date,
+        time_window=3,
+        cwd=str(tmp_path),
+    )
+    assert env_extra._is_rectangular
+    assert np.all(np.isfinite(env_extra._price_variation_matrix))
+    np.testing.assert_array_equal(
+        env_extra._price_variation_matrix[-1, :],
+        np.ones(4, dtype=np.float32),
+    )
+
+
+def test_price_variation_mutation_does_not_corrupt_episodes(tmp_path, monkeypatch):
+    poe_cls = _import_poe(monkeypatch)
+    df = _make_panel_df(T=10, N=3, F=3, seed=19)
+    env = poe_cls(
+        df=df,
+        initial_amount=1e6,
+        time_window=3,
+        new_gym_api=True,
+        cwd=str(tmp_path),
+    )
+    w = np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float32)
+
+    state1, info1 = env.reset()
+    baseline_pv0 = info1["price_variation"].copy()
+    info1["price_variation"][:] = -999.0
+    env.step(w)
+    _, _, _, _, info1_next = env.step(w)
+    baseline_pv2 = info1_next["price_variation"].copy()
+    info1_next["price_variation"][:] = 12345.0
+
+    # Reset for second episode: must match first episode exactly
+    state2, info2 = env.reset()
+    np.testing.assert_array_equal(info2["price_variation"], baseline_pv0)
+    env.step(w)
+    _, _, _, _, info2_next = env.step(w)
+    np.testing.assert_array_equal(info2_next["price_variation"], baseline_pv2)
+
+    # Non-rectangular path: internal cache must also be read-only and isolated
+    first_date = df["date"].min()
+    df_ragged = df[~((df["date"] == first_date) & (df["tic"] == "TIC0"))].reset_index(
+        drop=True
+    )
+    env_rag = poe_cls(
+        df=df_ragged,
+        initial_amount=1e6,
+        time_window=3,
+        cwd=str(tmp_path),
+    )
+    assert not env_rag._is_rectangular
+    assert all(not arr.flags.writeable for arr in env_rag._pv_by_time_idx)
+    _, rag_info_a = env_rag._get_state_and_info_from_time_index(5)
+    expected_rag_pv = rag_info_a["price_variation"].copy()
+    rag_info_a["price_variation"][:] = -777.0
+    _, rag_info_b = env_rag._get_state_and_info_from_time_index(5)
+    np.testing.assert_array_equal(rag_info_b["price_variation"], expected_rag_pv)
+
+
+def test_non_rectangular_reset_and_step_rollout(tmp_path, monkeypatch):
+    poe_cls = _import_poe(monkeypatch)
+    # Single-ticker fixture with duplicate row on t=0 -> non-rectangular, yet
+    # valid across full reset() and step() rollouts.
+    df = _make_panel_df(T=8, N=1, F=3, seed=44)
+    first_date = df["date"].min()
+    df_non_rect = pd.concat([df, df.iloc[[0]]], ignore_index=True)
+
+    env = poe_cls(
+        df=df_non_rect,
+        initial_amount=1e6,
+        time_window=3,
+        cwd=str(tmp_path),
+    )
+    assert not env._is_rectangular
+
+    obs = env.reset()
+    ref_state, ref_pv, _ = _reference_window_state(env, env._time_index)
+    assert obs.shape == (3, 1, 4)
+    np.testing.assert_allclose(obs, ref_state, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(env._price_variation, ref_pv, rtol=1e-6, atol=1e-6)
+
+    w = np.array([0.4, 0.6], dtype=np.float32)
+    for _ in range(4):
+        obs, reward, done, info = env.step(w)
+        ref_state, ref_pv, _ = _reference_window_state(env, env._time_index)
+        assert not done
+        assert np.isfinite(reward)
+        assert obs.shape == (3, 1, 3)
+        np.testing.assert_allclose(obs, ref_state, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            info["price_variation"], ref_pv, rtol=1e-6, atol=1e-6
+        )
+
+
+def test_missing_time_or_ticker_keys_rejected(tmp_path, monkeypatch):
+    poe_cls = _import_poe(monkeypatch)
+    df = _make_panel_df(T=6, N=2, F=3, seed=8)
+
+    df_nat = df.copy()
+    df_nat.loc[0, "date"] = pd.NaT
+    with pytest.raises(ValueError, match="time column"):
+        poe_cls(df=df_nat, initial_amount=1e6, time_window=2, cwd=str(tmp_path))
+
+    df_nan_tic = df.copy()
+    df_nan_tic.loc[0, "tic"] = np.nan
+    with pytest.raises(ValueError, match="ticker column"):
+        poe_cls(df=df_nan_tic, initial_amount=1e6, time_window=2, cwd=str(tmp_path))

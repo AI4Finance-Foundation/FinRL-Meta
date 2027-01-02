@@ -404,6 +404,19 @@ class PortfolioOptimizationEnv(gym.Env):
         features = self._features
         n_feats = len(features)
 
+        if self._df[time_col].isna().any():
+            raise ValueError(
+                "Input dataframe contains missing values (NaT/NaN) in time column '{}'.".format(
+                    time_col
+                )
+            )
+        if self._df[tic_col].isna().any():
+            raise ValueError(
+                "Input dataframe contains missing values (NaN/None) in ticker column '{}'.".format(
+                    tic_col
+                )
+            )
+
         time_codes, sorted_times = pd.factorize(self._df[time_col], sort=True)
         tic_codes, tic_list = pd.factorize(self._df[tic_col], sort=False)
         self._sorted_times = sorted_times
@@ -456,6 +469,18 @@ class PortfolioOptimizationEnv(gym.Env):
         self._is_rectangular = is_rectangular
 
         pv_df = self._df_price_variation
+        if pv_df[time_col].isna().any():
+            raise ValueError(
+                "Price variation dataframe contains missing values (NaT/NaN) in time column '{}'.".format(
+                    time_col
+                )
+            )
+        if pv_df[tic_col].isna().any():
+            raise ValueError(
+                "Price variation dataframe contains missing values (NaN/None) in ticker column '{}'.".format(
+                    tic_col
+                )
+            )
         pv_vals = pv_df[self._valuation_feature].to_numpy(dtype=np.float32, copy=False)
         same_layout_as_pv = (
             len(pv_df) == n_rows
@@ -477,10 +502,11 @@ class PortfolioOptimizationEnv(gym.Env):
             feature_vals = self._df[features].to_numpy(dtype=np.float32, copy=False)
             panel_tfn = np.empty((n_times, n_feats, n_tics), dtype=np.float32)
             panel_tfn[time_codes, :, tic_codes] = feature_vals
+            panel_tfn.flags.writeable = False
             self._panel_tfn = panel_tfn
 
-            pv_matrix = np.empty((n_times, n_tics + 1), dtype=np.float32)
-            pv_matrix[:, 0] = 1.0
+            pv_matrix = np.ones((n_times, n_tics + 1), dtype=np.float32)
+            valid_pv = (pv_time_codes >= 0) & (pv_tic_codes >= 0)
             if (
                 same_layout_as_pv
                 and np.array_equal(
@@ -492,7 +518,19 @@ class PortfolioOptimizationEnv(gym.Env):
             ):
                 pv_matrix[:, 1:] = pv_vals.reshape(n_times, n_tics)
             else:
-                pv_matrix[pv_time_codes, 1 + pv_tic_codes] = pv_vals
+                vt = pv_time_codes[valid_pv]
+                vn = pv_tic_codes[valid_pv]
+                vv = pv_vals[valid_pv]
+                if len(vt) > 1:
+                    flat_pv_keys = vt.astype(np.int64) * n_tics + vn.astype(np.int64)
+                    sorted_pv_keys = np.sort(flat_pv_keys)
+                    if np.any(sorted_pv_keys[1:] == sorted_pv_keys[:-1]):
+                        _, first_idx = np.unique(flat_pv_keys, return_index=True)
+                        vt = vt[first_idx]
+                        vn = vn[first_idx]
+                        vv = vv[first_idx]
+                pv_matrix[vt, 1 + vn] = vv
+            pv_matrix.flags.writeable = False
             self._price_variation_matrix = pv_matrix
         else:
             self._panel_tfn = None
@@ -512,8 +550,12 @@ class PortfolioOptimizationEnv(gym.Env):
                 grp_rows = tic_order[tic_starts[tic_idx] : tic_starts[tic_idx + 1]]
                 grp_times = time_codes[grp_rows]
                 sub_order = np.argsort(grp_times, kind="mergesort")
-                ragged_times.append(grp_times[sub_order])
-                ragged_features.append(feature_vals[grp_rows[sub_order]])
+                rt = grp_times[sub_order]
+                rf = feature_vals[grp_rows[sub_order]]
+                rt.flags.writeable = False
+                rf.flags.writeable = False
+                ragged_times.append(rt)
+                ragged_features.append(rf)
             self._ragged_times = ragged_times
             self._ragged_features = ragged_features
 
@@ -525,10 +567,11 @@ class PortfolioOptimizationEnv(gym.Env):
                     pv_by_time[t_int] = [val]
                 else:
                     pv_by_time[t_int].append(val)
-            self._pv_by_time_idx = [
-                np.array([1.0] + pv_by_time.get(t_idx, []), dtype=np.float32)
-                for t_idx in range(n_times)
-            ]
+            self._pv_by_time_idx = []
+            for t_idx in range(n_times):
+                pv_arr = np.array([1.0] + pv_by_time.get(t_idx, []), dtype=np.float32)
+                pv_arr.flags.writeable = False
+                self._pv_by_time_idx.append(pv_arr)
 
     def _get_state_and_info_from_time_index(self, time_index):
         """Gets state and information given a time index. It also updates "data"
@@ -573,12 +616,12 @@ class PortfolioOptimizationEnv(gym.Env):
 
         if self._is_rectangular:
             # O(1) price variation slice and O(F * N * W) contiguous panel transpose
-            self._price_variation = self._price_variation_matrix[time_index]
+            self._price_variation = self._price_variation_matrix[time_index].copy()
             state = np.ascontiguousarray(
                 self._panel_tfn[start_index : time_index + 1].transpose(1, 2, 0)
             )
         else:
-            self._price_variation = self._pv_by_time_idx[time_index]
+            self._price_variation = self._pv_by_time_idx[time_index].copy()
             end_exclusive = time_index + 1
             tic_slices = []
             for tic_times, tic_features in zip(
