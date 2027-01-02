@@ -39,27 +39,27 @@ _NS_1600 = 16 * 3600 * 1_000_000_000
 
 
 def _normalize_resample_freq(time_interval: str) -> str:
-    """Normalizes legacy pandas uppercase frequency aliases ('60S', '1H', '1T')
-    to pandas 2.2+/3.0-compatible lowercase equivalents ('60s', '1h', '1min').
+    """Normalizes legacy pandas frequency aliases ('60S', '1S', 'S', '1T', 'T',
+    '1Min', 'Min', '1H', 'H') to pandas 2.2+/3.0-compatible lowercase equivalents.
     """
-    if (
-        len(time_interval) >= 2
-        and time_interval[-1] == "S"
-        and time_interval[:-1].isdigit()
-    ):
-        return time_interval[:-1] + "s"
-    if (
-        len(time_interval) >= 2
-        and time_interval[-1] == "T"
-        and time_interval[:-1].isdigit()
-    ):
-        return time_interval[:-1] + "min"
-    if (
-        len(time_interval) >= 2
-        and time_interval[-1] == "H"
-        and time_interval[:-1].isdigit()
-    ):
-        return time_interval[:-1] + "h"
+    s = time_interval.strip()
+    if not s:
+        return time_interval
+    if s.endswith("Min"):
+        prefix = s[:-3]
+        return prefix + "min"
+    if s.endswith("T"):
+        prefix = s[:-1]
+        if not prefix or prefix.isdigit():
+            return prefix + "min"
+    if s.endswith("S"):
+        prefix = s[:-1]
+        if not prefix or prefix.isdigit():
+            return prefix + "s"
+    if s.endswith("H"):
+        prefix = s[:-1]
+        if not prefix or prefix.isdigit():
+            return prefix + "h"
     return time_interval
 
 
@@ -70,8 +70,10 @@ def _parse_wrds_timestamps(dates: pd.Series, times_m: pd.Series) -> pd.Series:
         return pd.to_datetime(ts_str, format="%Y-%m-%d %H:%M:%S.%f")
     except (ValueError, TypeError):
         has_dot = ts_str.str.contains(".", regex=False)
-        if has_dot.all():
+        if not has_dot.any():
             return pd.to_datetime(ts_str, format="%Y-%m-%d %H:%M:%S")
+        if has_dot.all():
+            return pd.to_datetime(ts_str, format="%Y-%m-%d %H:%M:%S.%f")
         ts_normalized = ts_str.where(has_dot, ts_str + ".000000")
         return pd.to_datetime(ts_normalized, format="%Y-%m-%d %H:%M:%S.%f")
 
@@ -163,10 +165,26 @@ class Wrds(_Base):
             print("Data clean finished")
             return
 
+        if df["time"].isna().any():
+            raise ValueError(
+                "Input dataframe contains missing values (NaT/NaN) in 'time' column."
+            )
+        if df["tic"].isna().any():
+            raise ValueError(
+                "Input dataframe contains missing values (NaN/None) in 'tic' column."
+            )
+
         # remove 16:00:00 data without formatting every timestamp to Python strings
         time_col = df["time"]
         if time_col.dtype == np.dtype("datetime64[ns]"):
             is_1600 = (time_col.array.asi8 % _NS_PER_DAY) == _NS_1600
+        elif pd.api.types.is_datetime64_any_dtype(time_col):
+            is_1600 = (
+                (time_col.dt.hour == 16)
+                & (time_col.dt.minute == 0)
+                & (time_col.dt.second == 0)
+                & (time_col.dt.nanosecond == 0)
+            )
         else:
             is_1600 = time_col.astype(str).str.endswith("16:00:00")
         if is_1600.any():
@@ -220,9 +238,12 @@ class Wrds(_Base):
             ohlcv[:, :, 4][missing] = 0.0
 
         flat_ohlcv = ohlcv.reshape(n_tics * n_times, 5)
+        tiled_times = normal_time.take(
+            np.tile(np.arange(n_times, dtype=np.intp), n_tics)
+        )
         df = pd.DataFrame(
             {
-                "time": np.tile(normal_time, n_tics),
+                "time": tiled_times,
                 "open": flat_ohlcv[:, 0],
                 "high": flat_ohlcv[:, 1],
                 "low": flat_ohlcv[:, 2],

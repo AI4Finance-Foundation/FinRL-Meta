@@ -233,3 +233,130 @@ def test_missing_wrds_dependency_raises_module_not_found(monkeypatch):
     assert proc.start_date == "2021-01-04"
     with pytest.raises(ModuleNotFoundError, match="wrds"):
         Wrds("wrds", "2021-01-04", "2021-01-05", "60", if_offline=False)
+
+
+def test_parse_wrds_timestamps_whole_and_fractional_fast_paths(monkeypatch):
+    dates_whole = pd.Series(["2021-01-04", "2021-01-04", "2021-01-05"])
+    times_whole = pd.Series(["09:30:00", "09:31:00", "15:59:00"])
+    seen_formats = []
+    orig_to_datetime = pd.to_datetime
+
+    def spy_to_datetime(arg, *args, **kwargs):
+        seen_formats.append(kwargs.get("format"))
+        return orig_to_datetime(arg, *args, **kwargs)
+
+    monkeypatch.setattr(wrds_mod.pd, "to_datetime", spy_to_datetime)
+    parsed_whole = wrds_mod._parse_wrds_timestamps(dates_whole, times_whole)
+    assert seen_formats[-1] == "%Y-%m-%d %H:%M:%S"
+    assert list(parsed_whole) == [
+        pd.Timestamp("2021-01-04 09:30:00"),
+        pd.Timestamp("2021-01-04 09:31:00"),
+        pd.Timestamp("2021-01-05 15:59:00"),
+    ]
+
+    dates_frac = pd.Series(["2021-01-04", "2021-01-04"])
+    times_frac = pd.Series(["09:30:00.250000", "09:30:01.500000"])
+    parsed_frac = wrds_mod._parse_wrds_timestamps(dates_frac, times_frac)
+    assert seen_formats[-1] == "%Y-%m-%d %H:%M:%S.%f"
+    assert parsed_frac.iloc[0] == pd.Timestamp("2021-01-04 09:30:00.250000")
+
+
+def test_clean_data_tz_aware_dst_and_microsecond_resolution():
+    # DST-spanning tz-aware timestamps (America/New_York across 2021-03-14 spring-forward)
+    times_ny = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2021-03-12 09:30:00", tz="America/New_York"),
+            pd.Timestamp("2021-03-12 16:00:00", tz="America/New_York"),
+            pd.Timestamp("2021-03-15 09:30:00", tz="America/New_York"),
+            pd.Timestamp("2021-03-15 16:00:00", tz="America/New_York"),
+        ]
+    )
+    df_ny = pd.DataFrame(
+        {
+            "time": times_ny,
+            "open": [100.0, 999.0, 102.0, 999.0],
+            "high": [101.0, 999.0, 103.0, 999.0],
+            "low": [99.0, 999.0, 101.0, 999.0],
+            "close": [100.5, 999.0, 102.5, 999.0],
+            "volume": [50.0, 10.0, 60.0, 10.0],
+            "tic": ["AAPL"] * 4,
+        }
+    )
+    proc = _make_offline_wrds()
+    proc.dataframe = df_ny
+    proc.clean_data()
+    out_ny = proc.dataframe
+
+    assert isinstance(out_ny["time"].dtype, pd.DatetimeTZDtype)
+    assert str(out_ny["time"].dt.tz) == "America/New_York"
+    assert len(out_ny) == 2
+    assert list(out_ny["time"].dt.hour) == [9, 9]
+    assert np.allclose(out_ny["close"].to_numpy(), [100.5, 102.5])
+
+    # datetime64[us] resolution (pandas 3.0 default) must filter 16:00:00 cleanly
+    times_us = pd.date_range("2021-01-04 15:59:00", periods=3, freq="1min").astype(
+        "datetime64[us]"
+    )
+    df_us = pd.DataFrame(
+        {
+            "time": times_us,
+            "open": [10.0, 99.0, 12.0],
+            "high": [10.5, 99.5, 12.5],
+            "low": [9.5, 98.5, 11.5],
+            "close": [10.2, 99.2, 12.2],
+            "volume": [100.0, 50.0, 200.0],
+            "tic": ["AAPL", "AAPL", "AAPL"],
+        }
+    )
+    proc.dataframe = df_us
+    proc.clean_data()
+    out_us = proc.dataframe
+    assert len(out_us) == 2
+    assert pd.Timestamp("2021-01-04 16:00:00") not in set(out_us["time"])
+    assert np.allclose(out_us["close"].to_numpy(), [10.2, 12.2])
+
+
+def test_clean_data_rejects_missing_time_or_ticker_keys():
+    base = pd.DataFrame(
+        {
+            "time": pd.date_range("2021-01-04 09:30:00", periods=3, freq="1min"),
+            "open": [10.0, 11.0, 12.0],
+            "high": [10.5, 11.5, 12.5],
+            "low": [9.5, 10.5, 11.5],
+            "close": [10.2, 11.2, 12.2],
+            "volume": [100.0, 200.0, 300.0],
+            "tic": ["AAPL", "AAPL", "AAPL"],
+        }
+    )
+    proc = _make_offline_wrds()
+
+    df_nat = base.copy()
+    df_nat.loc[0, "time"] = pd.NaT
+    proc.dataframe = df_nat
+    with pytest.raises(ValueError, match="time"):
+        proc.clean_data()
+
+    df_nan_tic = base.copy()
+    df_nan_tic.loc[0, "tic"] = np.nan
+    proc.dataframe = df_nan_tic
+    with pytest.raises(ValueError, match="tic"):
+        proc.clean_data()
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("60S", "60s"),
+        ("1S", "1s"),
+        ("S", "s"),
+        ("1T", "1min"),
+        ("T", "min"),
+        ("1Min", "1min"),
+        ("Min", "min"),
+        ("1H", "1h"),
+        ("H", "h"),
+        ("5min", "5min"),
+    ],
+)
+def test_normalize_resample_freq_aliases(raw, expected):
+    assert wrds_mod._normalize_resample_freq(raw) == expected
