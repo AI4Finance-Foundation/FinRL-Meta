@@ -590,3 +590,136 @@ def test_negative_volatility_sanitized_and_nan_outlay_rejected():
         )
         assert not committed
         assert len(m._perm_state) == 0
+
+
+def test_builtin_subclass_overriding_apply_trade_not_bypassed():
+    class FeeSqrtModel(SqrtImpactModel):
+        def apply_trade(self, trade_size, price, volatility, volume, symbol):
+            base = super().apply_trade(trade_size, price, volatility, volume, symbol)
+            extra_fee = 0.01 * abs(float(trade_size)) * float(price)
+            return TradeImpact(cost=base.cost + extra_fee, price_shift=base.price_shift)
+
+    prices = np.full((4, 2), 100.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e5)
+    fee_model = FeeSqrtModel()
+    env = PortfolioOptimizationImpactEnv(
+        cfg,
+        initial_amount=50_000.0,
+        max_trade_volume_pct=0.1,
+        impact_model=fee_model,
+    )
+    assert not env._has_try_batch_impact
+
+    calls = []
+    orig_apply = fee_model.apply_trade
+
+    def _tracked_apply(trade_size, price, volatility, volume, symbol):
+        calls.append((symbol, float(trade_size)))
+        return orig_apply(trade_size, price, volatility, volume, symbol)
+
+    fee_model.apply_trade = _tracked_apply
+    env.reset()
+
+    # Step 1: buy both stocks (cash cap downsizes buys through FeeSqrtModel.apply_trade)
+    _, _, _, _, info1 = env.step(np.array([-100.0, 0.0, 0.0], dtype=np.float32))
+    assert len(calls) >= 2
+    assert {sym for sym, _ in calls} == {"STK0", "STK1"}
+    assert info1["cost"] > 100.0  # includes the 1% custom fee
+    for sym in ("STK0", "STK1"):
+        assert fee_model.get_perm_state(sym) > 0.0
+
+    # Step 2: sell STK0 to verify sells also go through subclass apply_trade
+    calls.clear()
+    _, _, _, _, info2 = env.step(np.array([0.0, -100.0, 100.0], dtype=np.float32))
+    assert any(sym == "STK0" and sz < 0.0 for sym, sz in calls)
+    assert info2["cost"] > 0.0
+
+    # Subclass overriding apply_trade AND all batch hooks keeps batch path enabled
+    class FullBatchFeeSqrt(SqrtImpactModel):
+        def apply_trade(self, trade_size, price, volatility, volume, symbol):
+            return super().apply_trade(trade_size, price, volatility, volume, symbol)
+
+        def preview_trades_batch(self, *args, **kwargs):
+            return super().preview_trades_batch(*args, **kwargs)
+
+        def apply_trades_batch(self, *args, **kwargs):
+            return super().apply_trades_batch(*args, **kwargs)
+
+        def try_apply_trades_batch(self, *args, **kwargs):
+            return super().try_apply_trades_batch(*args, **kwargs)
+
+    env_full = PortfolioOptimizationImpactEnv(
+        cfg, initial_amount=50_000.0, impact_model=FullBatchFeeSqrt()
+    )
+    assert env_full._has_try_batch_impact
+
+
+def test_custom_ow_subclass_rollback_restores_transient_states():
+    class ProhibitiveOWModel(OWImpactModel):
+        def __init__(self, extra_cost=0.0, **kwargs):
+            super().__init__(**kwargs)
+            self.extra_cost = extra_cost
+
+        def apply_trade(self, trade_size, price, volatility, volume, symbol):
+            base = super().apply_trade(trade_size, price, volatility, volume, symbol)
+            return TradeImpact(
+                cost=base.cost + self.extra_cost, price_shift=base.price_shift
+            )
+
+    prices = np.full((4, 1), 100.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e5)
+
+    # Case A: fresh symbol (not previously in _transient_states) -> rejected buy must pop it
+    model_fresh = ProhibitiveOWModel(extra_cost=20_000.0, half_life_days=2.0)
+    env_fresh = PortfolioOptimizationImpactEnv(
+        cfg,
+        initial_amount=10_000.0,
+        max_trade_volume_pct=0.1,
+        impact_model=model_fresh,
+    )
+    assert not env_fresh._has_try_batch_impact
+    env_fresh.reset()
+    _, _, _, _, info_fresh = env_fresh.step(np.array([-100.0, 0.0], dtype=np.float32))
+    assert info_fresh["cost"] == 0.0
+    assert "STK0" not in model_fresh._perm_state
+    assert "STK0" not in model_fresh._transient_states
+    assert len(model_fresh._transient_states) == 0
+
+    # Case B: symbol with existing _transient_states -> rejected buy must restore prior value
+    model_prev = ProhibitiveOWModel(extra_cost=0.0, half_life_days=2.0)
+    env_prev = PortfolioOptimizationImpactEnv(
+        cfg,
+        initial_amount=10_000.0,
+        max_trade_volume_pct=0.1,
+        impact_model=model_prev,
+    )
+    env_prev.reset()
+    # Step 1: establish existing transient state via accepted buy (step() calls end_day())
+    _, _, _, _, info1 = env_prev.step(np.array([-100.0, 0.0], dtype=np.float32))
+    assert info1["cost"] > 0.0
+    expected_tr_before = model_prev._transient_states["STK0"]
+    expected_perm_before = model_prev.get_perm_state("STK0")
+    assert expected_tr_before > 0.0
+    assert expected_perm_before > 0.0
+
+    # Step 2: prohibitive cost forces buy rejection -> transient & perm states roll back cleanly
+    # (end_day() at the end of step 2 decays perm_state by 1 day, never adding rejected buy impact)
+    model_prev.extra_cost = 50_000.0
+    _, _, _, _, info2 = env_prev.step(np.array([-100.0, 0.0], dtype=np.float32))
+    assert info2["cost"] == 0.0
+    assert model_prev._transient_states["STK0"] == pytest.approx(
+        expected_tr_before, rel=1e-12
+    )
+    assert model_prev.get_perm_state("STK0") == pytest.approx(
+        expected_perm_before * (1.0 - model_prev.perm_decay_rate), rel=1e-12
+    )
+
+    # Direct budget-check rollback without end_day() restores both states bit-for-bit
+    perm_snap = model_prev.get_perm_state("STK0")
+    tr_snap = model_prev._transient_states["STK0"]
+    qty, cost = env_prev._apply_custom_buy_with_budget(
+        "STK0", 50, 100.0, 0.02, 1e5, avail_cash=500.0
+    )
+    assert (qty, cost) == (0, 0.0)
+    assert model_prev.get_perm_state("STK0") == pytest.approx(perm_snap, rel=1e-12)
+    assert model_prev._transient_states["STK0"] == pytest.approx(tr_snap, rel=1e-12)

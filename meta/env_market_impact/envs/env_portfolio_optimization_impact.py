@@ -36,7 +36,10 @@ from typing import Tuple
 import gymnasium as gym
 import numpy as np
 
+from .impact_models import ACImpactModel
+from .impact_models import BaselineImpactModel
 from .impact_models import ImpactModel
+from .impact_models import OWImpactModel
 from .impact_models import SqrtImpactModel
 
 EPS = 1e-8
@@ -120,14 +123,7 @@ class PortfolioOptimizationImpactEnv(gym.Env):
         )
         self.initial_portfolio_state = initial_portfolio_state
 
-        self._has_try_batch_impact = (
-            bool(getattr(self.impact_model, "_supports_vectorized_batch", False))
-            and type(self.impact_model).try_apply_trades_batch
-            is not ImpactModel.try_apply_trades_batch
-            and type(self.impact_model).preview_trades_batch
-            is not ImpactModel.preview_trades_batch
-            and hasattr(self.impact_model, "register_symbols")
-        )
+        self._has_try_batch_impact = self._supports_batch_impact(self.impact_model)
         self._symbol_indices: Optional[np.ndarray] = None
         self._bound_reset_gen: int = -1
         self._bind_impact_model()
@@ -152,6 +148,34 @@ class PortfolioOptimizationImpactEnv(gym.Env):
             low=0, high=1, shape=(action_space_dim,), dtype=np.float32
         )
         self.max_step = max(self.price_array.shape[0] - 1, 0)
+
+    def _supports_batch_impact(self, model: ImpactModel) -> bool:
+        mtype = type(model)
+        if not (
+            bool(getattr(model, "_supports_vectorized_batch", False))
+            and mtype.try_apply_trades_batch is not ImpactModel.try_apply_trades_batch
+            and mtype.preview_trades_batch is not ImpactModel.preview_trades_batch
+            and hasattr(model, "register_symbols")
+        ):
+            return False
+        for builtin_cls in (
+            SqrtImpactModel,
+            ACImpactModel,
+            OWImpactModel,
+            BaselineImpactModel,
+        ):
+            if isinstance(model, builtin_cls) and mtype is not builtin_cls:
+                if mtype.apply_trade is not builtin_cls.apply_trade and (
+                    mtype.preview_trades_batch
+                    is getattr(builtin_cls, "preview_trades_batch", None)
+                    or mtype.apply_trades_batch
+                    is getattr(builtin_cls, "apply_trades_batch", None)
+                    or mtype.try_apply_trades_batch
+                    is getattr(builtin_cls, "try_apply_trades_batch", None)
+                ):
+                    return False
+                break
+        return True
 
     def _bind_impact_model(self) -> None:
         if self._has_try_batch_impact:
@@ -421,20 +445,35 @@ class PortfolioOptimizationImpactEnv(gym.Env):
             return 0, 0.0
         cur_shares = min(shares, max_notional_shares)
 
-        perm_state = self.impact_model._perm_state
+        perm_state = getattr(self.impact_model, "_perm_state", None)
+        transient_states = getattr(self.impact_model, "_transient_states", None)
 
         def _try_once(qty: int) -> Tuple[bool, float]:
-            was_active = sym in perm_state
-            prev_val = perm_state.get(sym, 0.0) if was_active else None
+            has_perm = perm_state is not None
+            was_active = sym in perm_state if has_perm else False
+            prev_val = perm_state.get(sym, 0.0) if (has_perm and was_active) else None
+            has_transient = transient_states is not None
+            was_t_active = sym in transient_states if has_transient else False
+            prev_t_val = (
+                transient_states.get(sym, 0.0)
+                if (has_transient and was_t_active)
+                else None
+            )
             res = self.impact_model.apply_trade(qty, price, volatility, volume, sym)
             outlay = qty * price + res.cost
             if outlay <= avail_cash:
                 return True, res.cost
-            # Roll back permanent impact for rejected buy attempt
-            if was_active:
-                perm_state[sym] = prev_val
-            else:
-                perm_state.pop(sym, None)
+            # Roll back permanent and transient impact for rejected buy attempt
+            if has_perm:
+                if was_active:
+                    perm_state[sym] = prev_val
+                else:
+                    perm_state.pop(sym, None)
+            if has_transient:
+                if was_t_active:
+                    transient_states[sym] = prev_t_val
+                else:
+                    transient_states.pop(sym, None)
             return False, outlay
 
         ok, outlay_or_cost = _try_once(cur_shares)
