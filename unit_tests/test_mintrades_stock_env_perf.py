@@ -482,7 +482,8 @@ def test_preindex_panel_rejects_noncontiguous_and_inconsistent_ticker_order():
     )
     assert env2._close_panel.shape == (2, 2)
     np.testing.assert_allclose(env2._close_panel[0], [10.0, 100.0])
-    np.testing.assert_allclose(env2._close_panel[1], [110.0, 11.0])
+    np.testing.assert_allclose(env2._close_panel[1], [11.0, 110.0])
+    np.testing.assert_allclose(env2._tech_panel[1, 0], [2.0, 20.0])
 
 
 def test_cash_constrained_buys_follow_descending_action_priority():
@@ -572,5 +573,225 @@ def test_vectorized_sells_record_trade_history_and_fallback_tics_length():
     env_short.reset()
     env_short.step(np.array([0.5, 0.5], dtype=np.float32))
     df_act = env_short.save_action_memory()
-    assert list(df_act.columns) == ["AAA", "STK1"]
+    assert list(df_act.columns) == ["AAA", "BBB"]
     assert len(df_act) == 1
+    np.testing.assert_allclose(env_short._close_panel[1], [11.0, 20.0])
+
+    # Single unique ticker in a stock_dim=2 fallback still pads _tics to stock_dim
+    df_one_tic = pd.DataFrame(
+        {
+            "date": [dates[0], dates[1], dates[2]],
+            "tic": ["AAA", "AAA", "AAA"],
+            "close": [10.0, 11.0, 12.0],
+            "macd": [1.0, 2.0, 3.0],
+        },
+        index=pd.Index([0, 0, 1]),  # non-contiguous for stock_dim=2 -> fallback
+    )
+    env_one = StockTradingEnvMinTrades(
+        df=df_one_tic,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    assert list(env_one._tics) == ["AAA", "STK1"]
+
+
+def test_preindex_edge_cases_overflow_nullable_string_and_unsorted_index():
+    dates = pd.date_range("2022-01-01", periods=3, freq="B")
+
+    # 1) Nullable StringDtype containing pd.NA must not raise TypeError
+    df_str_na = pd.DataFrame(
+        {
+            "date": [dates[0], dates[0], dates[1], dates[1]],
+            "tic": pd.array(["AAA", "BBB", "AAA", pd.NA], dtype="string"),
+            "close": [10.0, 20.0, 11.0, 99.0],
+            "macd": [1.0, 2.0, 3.0, 4.0],
+        },
+        index=pd.Index([0, 0, 1, 1]),
+    )
+    env_str_na = StockTradingEnvMinTrades(
+        df=df_str_na,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    np.testing.assert_allclose(env_str_na._close_panel[0], [10.0, 20.0])
+    np.testing.assert_allclose(
+        env_str_na._close_panel[1], [11.0, np.nan], equal_nan=True
+    )
+
+    # 2) Missing "tic" column in both contiguous multi-ticker and single-ticker fast paths
+    df_no_tic = pd.DataFrame(
+        {
+            "date": [dates[0], dates[0], dates[1], dates[1]],
+            "close": [10.0, 20.0, 11.0, 21.0],
+            "macd": [1.0, 2.0, 3.0, 4.0],
+        },
+        index=pd.Index([0, 0, 1, 1]),
+    )
+    env_no_tic = StockTradingEnvMinTrades(
+        df=df_no_tic,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    assert list(env_no_tic._tics) == ["STK0", "STK1"]
+
+    df_single_no_tic = pd.DataFrame(
+        {
+            "date": dates,
+            "close": [10.0, 11.0, 12.0],
+            "macd": [1.0, 2.0, 3.0],
+        }
+    )
+    env_single_no_tic = StockTradingEnvMinTrades(
+        df=df_single_no_tic,
+        stock_dim=1,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0],
+        buy_cost_pct=[0.001],
+        sell_cost_pct=[0.001],
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=1,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    assert list(env_single_no_tic._tics) == ["STK0"]
+
+    # 3) Tiny close price must not overflow int64 in Phase 2 buy sizing or _buy_stock
+    df_tiny = _make_df(
+        stock_dim=2,
+        num_days=3,
+        closes=np.array([[1e-14, 100.0], [1e-14, 100.0], [1e-14, 100.0]]),
+    )
+    env_tiny = StockTradingEnvMinTrades(
+        df=df_tiny,
+        stock_dim=2,
+        hmax=100,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    env_tiny.reset()
+    env_tiny.step(np.array([1.0, 1.0], dtype=np.float32))
+    np.testing.assert_array_equal(env_tiny.state[3:5], [100.0, 99.0])
+    assert env_tiny.state[0] == pytest.approx(10_000.0 - 99.0 * 100.1, rel=1e-9)
+    # Invalid price on stock 0 must not cancel valid buy on stock 1
+    env_tiny.reset()
+    env_tiny.state[1] = np.nan
+    env_tiny.step(np.array([1.0, 1.0], dtype=np.float32))
+    assert env_tiny.state[3] == 0.0
+    assert env_tiny.state[4] == 99.0
+    # _buy_stock also guards tiny close and NaN unit_cost
+    bought_tiny = env_tiny._buy_stock(0, 100.0)
+    assert bought_tiny == 100.0
+    env_tiny.state[0] = float("inf")
+    assert env_tiny._buy_stock(1, 10.0) == 0.0
+
+    # 4) Unsorted numeric index sorts chronologically & 1-based index resolves day=1 to idx 0
+    df_unsorted = pd.DataFrame(
+        {
+            "date": [dates[1], dates[1], dates[0], dates[0], dates[2], dates[2]],
+            "tic": ["AAA", "BBB"] * 3,
+            "close": [11.0, 21.0, 10.0, 20.0, 12.0, 22.0],
+            "macd": [2.0, 4.0, 1.0, 3.0, 3.0, 5.0],
+        },
+        index=pd.Index([1, 1, 0, 0, 2, 2]),
+    )
+    env_unsorted = StockTradingEnvMinTrades(
+        df=df_unsorted,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    assert list(env_unsorted._unique_days) == [0, 1, 2]
+    np.testing.assert_allclose(env_unsorted._close_panel[0], [10.0, 20.0])
+    np.testing.assert_allclose(env_unsorted._close_panel[1], [11.0, 21.0])
+
+    df_one_based = pd.DataFrame(
+        {
+            "date": [dates[0], dates[0], dates[1], dates[1]],
+            "tic": ["AAA", "BBB", "AAA", "BBB"],
+            "close": [10.0, 20.0, 11.0, 21.0],
+            "macd": [1.0, 2.0, 3.0, 4.0],
+        },
+        index=pd.Index([1, 1, 2, 2]),
+    )
+    env_1b = StockTradingEnvMinTrades(
+        df=df_one_based,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        day=1,
+        print_verbosity=0,
+    )
+    assert env_1b._day_idx == 0
+    np.testing.assert_allclose(env_1b.state[1:3], [10.0, 20.0])
+
+    # 5) Multi-stock sell trade_history entries are distinct dicts (no shared reference)
+    df_hist = _make_df(stock_dim=2, num_days=3, closes=np.full((3, 2), 100.0))
+    env_hist = StockTradingEnvMinTrades(
+        df=df_hist,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[10, 10],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    env_hist.reset()
+    env_hist.step(np.array([-1.0, -1.0], dtype=np.float32))
+    assert len(env_hist.trade_history) == 2
+    assert env_hist.trade_history[0] is not env_hist.trade_history[1]

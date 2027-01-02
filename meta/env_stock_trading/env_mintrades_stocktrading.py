@@ -115,8 +115,15 @@ class StockTradingEnvMinTrades(gym.Env):
         ``sum([tech.tolist() ...], [])`` overhead while preserving exact
         day ordering, ticker alignment, and single- vs multi-ticker semantics.
         """
+        idx = self.df.index
+        if isinstance(idx, pd.DatetimeIndex) or pd.api.types.is_numeric_dtype(
+            idx.dtype
+        ):
+            sort_days = not idx.is_monotonic_increasing
+        else:
+            sort_days = False
         index_codes, unique_days = pd.factorize(
-            self.df.index, sort=False, use_na_sentinel=True
+            idx, sort=sort_days, use_na_sentinel=True
         )
         valid_mask = index_codes >= 0
         all_valid_index = bool(valid_mask.all())
@@ -174,8 +181,13 @@ class StockTradingEnvMinTrades(gym.Env):
                 )
             ):
                 if "tic" in self.df.columns:
-                    tic_2d = self.df["tic"].to_numpy().reshape(num_days, self.stock_dim)
-                    if num_days == 1 or bool(np.all(tic_2d == tic_2d[0])):
+                    tic_codes, _ = pd.factorize(
+                        self.df["tic"], sort=False, use_na_sentinel=True
+                    )
+                    tic_2d = tic_codes.reshape(num_days, self.stock_dim)
+                    if bool((tic_2d >= 0).all()) and (
+                        num_days == 1 or bool(np.all(tic_2d == tic_2d[0]))
+                    ):
                         is_contiguous_panel = True
                 else:
                     is_contiguous_panel = True
@@ -198,7 +210,10 @@ class StockTradingEnvMinTrades(gym.Env):
 
             first_rows = np.arange(num_days, dtype=np.intp) * self.stock_dim
             self._dates = self.df["date"].to_numpy()[first_rows].tolist()
-            self._tics = self.df["tic"].to_numpy()[: self.stock_dim].copy()
+            if "tic" in self.df.columns:
+                self._tics = self.df["tic"].to_numpy()[: self.stock_dim].copy()
+            else:
+                self._tics = np.array([f"STK{i}" for i in range(self.stock_dim)])
             self._turbulence_panel = (
                 risk_raw[first_rows].copy() if risk_raw is not None else None
             )
@@ -217,7 +232,10 @@ class StockTradingEnvMinTrades(gym.Env):
             else:
                 self._tech_panel = np.empty((num_days, 0, 1), dtype=np.float64)
             self._dates = self.df["date"].to_numpy().tolist()
-            self._tics = self.df["tic"].to_numpy().copy()
+            if "tic" in self.df.columns:
+                self._tics = self.df["tic"].to_numpy().copy()
+            else:
+                self._tics = np.array(["STK0"])
             self._turbulence_panel = risk_raw.copy() if risk_raw is not None else None
         else:
             # General fallback for arbitrary/unaligned day groupings (filters out index_code == -1)
@@ -243,6 +261,22 @@ class StockTradingEnvMinTrades(gym.Env):
                 valid_codes = index_codes[valid_pos]
 
             if valid_pos.size > 0:
+                tic_codes = None
+                if tic_vals is not None:
+                    tic_codes, unique_tics = pd.factorize(
+                        tic_vals[valid_pos], sort=False, use_na_sentinel=True
+                    )
+                    n_ut = min(len(unique_tics), self.stock_dim)
+                    if n_ut == self.stock_dim:
+                        self._tics = unique_tics[: self.stock_dim].copy()
+                    else:
+                        padded_tics = np.empty(self.stock_dim, dtype=object)
+                        if n_ut > 0:
+                            padded_tics[:n_ut] = unique_tics[:n_ut]
+                        for i in range(n_ut, self.stock_dim):
+                            padded_tics[i] = f"STK{i}"
+                        self._tics = padded_tics
+
                 order = np.argsort(valid_codes, kind="stable")
                 sorted_codes = valid_codes[order]
                 starts = np.searchsorted(sorted_codes, np.arange(num_days))
@@ -251,26 +285,27 @@ class StockTradingEnvMinTrades(gym.Env):
                     rows = valid_pos[order[starts[d] : ends[d]]]
                     if rows.size == 0:
                         continue
-                    n_rows = min(rows.size, self.stock_dim)
-                    self._close_panel[d, :n_rows] = close_arr[rows[:n_rows]]
-                    if num_techs > 0:
-                        self._tech_panel[d, :, :n_rows] = tech_raw[rows[:n_rows]].T
-                    if risk_raw is not None:
-                        self._turbulence_panel[d] = risk_raw[rows[0]]
-                    self._dates[d] = date_vals[rows[0]]
-                    if d == 0 and tic_vals is not None:
-                        day0_tics = tic_vals[rows]
-                        if day0_tics.size == self.stock_dim:
-                            self._tics = day0_tics.copy()
-                        elif day0_tics.size > self.stock_dim:
-                            self._tics = day0_tics[: self.stock_dim].copy()
-                        else:
-                            padded = np.empty(self.stock_dim, dtype=object)
-                            padded[: day0_tics.size] = day0_tics
-                            padded[day0_tics.size :] = [
-                                f"STK{i}" for i in range(day0_tics.size, self.stock_dim)
-                            ]
-                            self._tics = padded
+                    if tic_codes is not None:
+                        day_codes = tic_codes[order[starts[d] : ends[d]]]
+                        valid_day = (day_codes >= 0) & (day_codes < self.stock_dim)
+                        if not valid_day.any():
+                            continue
+                        v_rows = rows[valid_day]
+                        v_cols = day_codes[valid_day]
+                        self._close_panel[d, v_cols] = close_arr[v_rows]
+                        if num_techs > 0:
+                            self._tech_panel[d][:, v_cols] = tech_raw[v_rows].T
+                        if risk_raw is not None:
+                            self._turbulence_panel[d] = risk_raw[v_rows[0]]
+                        self._dates[d] = date_vals[v_rows[0]]
+                    else:
+                        n_rows = min(rows.size, self.stock_dim)
+                        self._close_panel[d, :n_rows] = close_arr[rows[:n_rows]]
+                        if num_techs > 0:
+                            self._tech_panel[d, :, :n_rows] = tech_raw[rows[:n_rows]].T
+                        if risk_raw is not None:
+                            self._turbulence_panel[d] = risk_raw[rows[0]]
+                        self._dates[d] = date_vals[rows[0]]
 
         # Backward-compatibility attribute without keeping a full slice per step
         self._day_idx = self._resolve_day_index(self.day)
@@ -278,12 +313,14 @@ class StockTradingEnvMinTrades(gym.Env):
     def _resolve_day_index(self, day: int) -> int:
         if self._num_days == 0:
             return 0
-        if 0 <= day < self._num_days:
+        unique_days = self._unique_days
+        if 0 <= day < self._num_days and unique_days[day] == day:
             return day
-        # Fallback if an integer day key indexes into _unique_days by label
-        pos = np.where(self._unique_days == day)[0]
+        pos = np.where(unique_days == day)[0]
         if pos.size > 0:
             return int(pos[0])
+        if 0 <= day < self._num_days:
+            return day
         return min(max(day, 0), self._num_days - 1)
 
     @property
@@ -429,15 +466,24 @@ class StockTradingEnvMinTrades(gym.Env):
 
         price = float(self.state[index + 1])
         cash = float(self.state[0])
-        if price <= 0.0 or not np.isfinite(price) or cash <= 0.0:
+        if (
+            price <= 0.0
+            or not np.isfinite(price)
+            or cash <= 0.0
+            or not np.isfinite(cash)
+        ):
             return 0.0
 
         unit_cost = price * (1.0 + float(self.buy_cost_pct[index]))
-        if unit_cost <= 0.0:
+        if unit_cost <= 0.0 or not np.isfinite(unit_cost):
             return 0.0
 
-        available_amount = int(cash // unit_cost)
-        buy_num_shares = min(available_amount, int(action))
+        req_shares = int(action)
+        ratio = cash / unit_cost
+        if not np.isfinite(ratio) or ratio >= req_shares:
+            buy_num_shares = req_shares
+        else:
+            buy_num_shares = int(ratio)
         while buy_num_shares > 0 and buy_num_shares * unit_cost > cash:
             buy_num_shares -= 1
 
@@ -568,7 +614,7 @@ class StockTradingEnvMinTrades(gym.Env):
                 self.cost += float(fees.sum())
                 n_sold = int(valid_sell.sum())
                 self.trades += n_sold
-                self.trade_history.extend([{"profit": 0.0}] * n_sold)
+                self.trade_history.extend({"profit": 0.0} for _ in range(n_sold))
                 self.trade_days.add(self._get_date())
                 executed_actions[valid_sell] = -sell_shares.astype(np.int64)
                 traded_any = True
@@ -594,7 +640,7 @@ class StockTradingEnvMinTrades(gym.Env):
                 self.cost += float(fees.sum())
                 n_sold = int(sell_mask.sum())
                 self.trades += n_sold
-                self.trade_history.extend([{"profit": 0.0}] * n_sold)
+                self.trade_history.extend({"profit": 0.0} for _ in range(n_sold))
                 self.trade_days.add(self._get_date())
                 executed_actions[sell_mask] = -sell_shares.astype(np.int64)
                 traded_any = True
@@ -603,21 +649,31 @@ class StockTradingEnvMinTrades(gym.Env):
             cash = float(work_state[0])
             buy_mask = (act_shares > 0) & (w_prices > 0.0) & np.isfinite(w_prices)
             if cash > 0.0 and buy_mask.any():
-                buy_prices = w_prices[buy_mask]
-                unit_costs = buy_prices * (1.0 + self.buy_cost_pct[buy_mask])
-                valid_u = unit_costs > 0.0
-                if valid_u.all():
-                    affordable = np.floor(cash / unit_costs).astype(np.int64)
-                    req_buy = act_shares[buy_mask]
-                    buy_shares = np.minimum(affordable, req_buy)
-                    buy_amounts = (
-                        buy_prices * buy_shares * (1.0 + self.buy_cost_pct[buy_mask])
+                cand_idx = np.flatnonzero(buy_mask)
+                cand_prices = w_prices[cand_idx]
+                unit_costs_all = cand_prices * (1.0 + self.buy_cost_pct[cand_idx])
+                valid_u = (unit_costs_all > 0.0) & np.isfinite(unit_costs_all)
+                if valid_u.any():
+                    buy_indices_all = cand_idx[valid_u]
+                    buy_prices = cand_prices[valid_u]
+                    unit_costs = unit_costs_all[valid_u]
+                    buy_rates = self.buy_cost_pct[buy_indices_all]
+                    req_buy = act_shares[buy_indices_all]
+                    max_aff = np.floor(cash / unit_costs)
+                    affordable = np.where(
+                        max_aff >= req_buy,
+                        req_buy,
+                        np.minimum(max_aff, float(2**53)).astype(np.int64),
                     )
+                    buy_shares = np.minimum(affordable, req_buy)
+                    buy_amounts = buy_prices * buy_shares * (1.0 + buy_rates)
                     total_buy = float(buy_amounts.sum())
                     if total_buy > cash:
                         # Allocate scarce cash in descending action-priority order
                         # (breaking ties by ascending stock index).
-                        prio_order = np.argsort(-act_arr[buy_mask], kind="stable")
+                        prio_order = np.argsort(
+                            -act_arr[buy_indices_all], kind="stable"
+                        )
                         for pos, k in enumerate(prio_order):
                             sh = int(buy_shares[k])
                             if sh <= 0:
@@ -634,16 +690,12 @@ class StockTradingEnvMinTrades(gym.Env):
                                 buy_shares[k] = sh
                                 amt = sh * u
                             cash = max(0.0, cash - amt)
-                        buy_amounts = (
-                            buy_prices
-                            * buy_shares
-                            * (1.0 + self.buy_cost_pct[buy_mask])
-                        )
+                        buy_amounts = buy_prices * buy_shares * (1.0 + buy_rates)
                         total_buy = float(buy_amounts.sum())
                     pos_b = buy_shares > 0
                     if pos_b.any():
                         work_state[0] = max(0.0, float(work_state[0]) - total_buy)
-                        buy_indices = np.flatnonzero(buy_mask)[pos_b]
+                        buy_indices = buy_indices_all[pos_b]
                         final_buy_sh = buy_shares[pos_b]
                         final_prices = buy_prices[pos_b]
                         w_shares[buy_indices] += final_buy_sh
