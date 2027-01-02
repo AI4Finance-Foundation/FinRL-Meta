@@ -219,11 +219,13 @@ class StockTradingEnvMinTrades(gym.Env):
             )
         elif (
             all_valid_index
+            and num_days > 0
             and num_tics <= 1
             and num_days == len(self.df)
             and self.stock_dim == 1
+            and bool(np.array_equal(index_codes, np.arange(num_days, dtype=np.intp)))
         ):
-            # Single-ticker DataFrame fast path (one row per day)
+            # Single-ticker DataFrame fast path (one row per day in chronological order)
             self._close_panel = np.ascontiguousarray(close_arr.reshape(num_days, 1))
             if num_techs > 0:
                 self._tech_panel = np.ascontiguousarray(
@@ -233,7 +235,7 @@ class StockTradingEnvMinTrades(gym.Env):
                 self._tech_panel = np.empty((num_days, 0, 1), dtype=np.float64)
             self._dates = self.df["date"].to_numpy().tolist()
             if "tic" in self.df.columns:
-                self._tics = self.df["tic"].to_numpy().copy()
+                self._tics = self.df["tic"].to_numpy()[:1].copy()
             else:
                 self._tics = np.array(["STK0"])
             self._turbulence_panel = risk_raw.copy() if risk_raw is not None else None
@@ -261,10 +263,14 @@ class StockTradingEnvMinTrades(gym.Env):
                 valid_codes = index_codes[valid_pos]
 
             if valid_pos.size > 0:
+                order = np.argsort(valid_codes, kind="stable")
+                ordered_pos = valid_pos[order]
+                sorted_codes = valid_codes[order]
+
                 tic_codes = None
                 if tic_vals is not None:
                     tic_codes, unique_tics = pd.factorize(
-                        tic_vals[valid_pos], sort=False, use_na_sentinel=True
+                        tic_vals[ordered_pos], sort=False, use_na_sentinel=True
                     )
                     n_ut = min(len(unique_tics), self.stock_dim)
                     if n_ut == self.stock_dim:
@@ -277,16 +283,14 @@ class StockTradingEnvMinTrades(gym.Env):
                             padded_tics[i] = f"STK{i}"
                         self._tics = padded_tics
 
-                order = np.argsort(valid_codes, kind="stable")
-                sorted_codes = valid_codes[order]
                 starts = np.searchsorted(sorted_codes, np.arange(num_days))
                 ends = np.searchsorted(sorted_codes, np.arange(num_days), side="right")
                 for d in range(num_days):
-                    rows = valid_pos[order[starts[d] : ends[d]]]
+                    rows = ordered_pos[starts[d] : ends[d]]
                     if rows.size == 0:
                         continue
                     if tic_codes is not None:
-                        day_codes = tic_codes[order[starts[d] : ends[d]]]
+                        day_codes = tic_codes[starts[d] : ends[d]]
                         valid_day = (day_codes >= 0) & (day_codes < self.stock_dim)
                         if not valid_day.any():
                             continue

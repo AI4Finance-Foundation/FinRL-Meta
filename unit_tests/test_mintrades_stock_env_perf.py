@@ -795,3 +795,68 @@ def test_preindex_edge_cases_overflow_nullable_string_and_unsorted_index():
     env_hist.step(np.array([-1.0, -1.0], dtype=np.float32))
     assert len(env_hist.trade_history) == 2
     assert env_hist.trade_history[0] is not env_hist.trade_history[1]
+
+
+def test_unsorted_single_ticker_and_chronological_fallback_tic_order():
+    dates = pd.date_range("2022-01-01", periods=3, freq="B")
+
+    # 1) Unsorted single-ticker DataFrame must fall through to sorted fallback
+    df_single_unsorted = pd.DataFrame(
+        {
+            "date": [dates[1], dates[0], dates[2]],
+            "tic": ["AAA", "AAA", "AAA"],
+            "close": [11.0, 10.0, 12.0],
+            "macd": [2.0, 1.0, 3.0],
+        },
+        index=pd.Index([1, 0, 2]),
+    )
+    env_single = StockTradingEnvMinTrades(
+        df=df_single_unsorted,
+        stock_dim=1,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0],
+        buy_cost_pct=[0.001],
+        sell_cost_pct=[0.001],
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=1,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    assert list(env_single._unique_days) == [0, 1, 2]
+    assert list(env_single._tics) == ["AAA"]
+    np.testing.assert_allclose(env_single._close_panel[:, 0], [10.0, 11.0, 12.0])
+    np.testing.assert_allclose(env_single._tech_panel[:, 0, 0], [1.0, 2.0, 3.0])
+    assert env_single.state[1] == pytest.approx(10.0)
+    assert env_single.data["close"] == pytest.approx(10.0)
+
+    # 2) General fallback factorizes tickers in chronological day-0-first order
+    df_reordered = pd.DataFrame(
+        {
+            "date": [dates[1], dates[1], dates[0], dates[0]],
+            "tic": ["BBB", "AAA", "AAA", "BBB"],
+            "close": [21.0, 11.0, 10.0, 20.0],
+            "macd": [4.0, 2.0, 1.0, 3.0],
+        },
+        index=pd.Index([1, 1, 0, 0]),
+    )
+    env_reordered = StockTradingEnvMinTrades(
+        df=df_reordered,
+        stock_dim=2,
+        hmax=10,
+        initial_amount=10_000.0,
+        num_stock_shares=[0, 0],
+        buy_cost_pct=[0.001, 0.001],
+        sell_cost_pct=[0.001, 0.001],
+        reward_scaling=1e-4,
+        state_space=5,
+        action_space=2,
+        tech_indicator_list=["macd"],
+        print_verbosity=0,
+    )
+    assert list(env_reordered._tics) == ["AAA", "BBB"]
+    np.testing.assert_allclose(env_reordered._close_panel[0], [10.0, 20.0])
+    np.testing.assert_allclose(env_reordered._close_panel[1], [11.0, 21.0])
+    np.testing.assert_allclose(env_reordered._tech_panel[0, 0], [1.0, 3.0])
+    np.testing.assert_allclose(env_reordered._tech_panel[1, 0], [2.0, 4.0])
