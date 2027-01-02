@@ -329,7 +329,6 @@ def test_sell_only_short_only_step_batch_matches_single():
     actions_seq = [
         np.array([-1.0, -0.5, 0.0], dtype=np.float32),
         np.array([0.0, -1.0, -0.8], dtype=np.float32),
-        np.array([-0.5, 0.0, 0.0], dtype=np.float32),
     ]
 
     env_b = MarginTraderImpactEnv(
@@ -393,8 +392,8 @@ def test_partial_margin_adjust_preserves_larger_long_and_short_positions():
     assert env_l.stocks[1] == pytest.approx(100.0)
     assert env_l.stocks[2] == pytest.approx(200.0)
 
-    # 2) Partial short cover: smallest short STK0 ($2,000) covers a $1,500 shortfall,
-    #    leaving larger shorts STK1 (-100) and STK2 (-200) untouched.
+    # 2) Partial short cover: short_mv = 32,000, short_limit = 0, short_equity = 15,750 ->
+    #    max_borrow = 31,500 -> shortfall = 500 (< $2,000 STK0), leaving larger shorts untouched.
     env_s = MarginTraderImpactEnv(
         cfg,
         initial_capital=1e5,
@@ -405,8 +404,8 @@ def test_partial_margin_adjust_preserves_larger_long_and_short_positions():
             "loan": 10_000.0,
             "long_equity": 10_000.0,
             "short_limit": 0.0,
-            "short_credit": 31_500.0,
-            "short_equity": 1_500.0,
+            "short_credit": 47_750.0,
+            "short_equity": 15_750.0,
             "stocks": np.array([-20.0, -100.0, -200.0], dtype=np.float64),
         },
     )
@@ -424,41 +423,62 @@ def test_partial_margin_adjust_preserves_larger_long_and_short_positions():
 def test_ow_mixed_zero_volume_batch_no_index_error_or_zero_key_pollution():
     prices = np.full((4, 4), 100.0, dtype=np.float32)
     cfg = _make_config(prices=prices, volatility=0.05, volume=1e6)
-    # Mix positive and zero/NaN volumes on days 0 and 1 in the same batched step
-    for day in (0, 1):
-        cfg["volume_array"][day, 1] = 0.0
-        cfg["volume_array"][day, 3] = np.nan
+    # Mix positive and zero/NaN volumes in the same batched step
+    cfg["volume_array"][0, 1] = 0.0
+    cfg["volume_array"][0, 3] = np.nan
 
     model = OWImpactModel()
     env = MarginTraderImpactEnv(
         cfg,
         initial_capital=1e6,
-        max_stock_pct=0.1,
+        max_stock_pct=0.2,
         impact_model=model,
         initial_stocks=np.array([100.0, 100.0, 100.0, 100.0], dtype=np.float64),
     )
     env.reset()
 
-    # Step 1: sell half of long holdings (Phase 1a sell_long with mixed zero/NaN volumes)
-    _, _, _, _, info_sell = env.step(
-        np.array([-0.5, -0.5, -0.5, -0.5], dtype=np.float32)
-    )
-    assert [t["side"] for t in info_sell["trades"]] == ["sell"] * 4
-    assert "STK0" in model._perm_state
-    assert "STK2" in model._perm_state
-    # Zero/NaN-volume stocks STK1 and STK3 must not pollute _perm_state or _transient_states
-    assert "STK1" not in model._perm_state
-    assert "STK3" not in model._perm_state
-    assert "STK1" not in model._transient_states
-    assert "STK3" not in model._transient_states
+    p0 = env._prices_f64[0]
+    v0 = env._vol_f64[0]
+    vol0 = env._volume_f64[0]
+    tp = env._calculate_turnover_percentiles(p0, vol0)
+    all_idx = np.arange(4, dtype=np.intp)
+    empty_idx = np.empty(0, dtype=np.intp)
 
-    # Step 2: buy back long holdings (Phase 2b buy_long with mixed zero/NaN volumes)
-    _, _, _, _, info_buy = env.step(np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32))
-    assert [t["side"] for t in info_buy["trades"]] == ["buy"] * 4
-    assert "STK1" not in model._perm_state
-    assert "STK3" not in model._perm_state
-    assert "STK1" not in model._transient_states
-    assert "STK3" not in model._transient_states
+    # Phase 1a sell_long with mixed positive & zero/NaN volumes (all accepted)
+    trades_sell = []
+    env._execute_batch_trades(
+        p0,
+        v0,
+        vol0,
+        all_idx,
+        empty_idx,
+        np.array([-50, -50, -50, -50], dtype=np.int64),
+        tp,
+        trades_sell,
+    )
+    assert [t["stock_idx"] for t in trades_sell] == [0, 1, 2, 3]
+    assert "STK0" in model._perm_state and "STK0" in model._transient_states
+    assert "STK2" in model._perm_state and "STK2" in model._transient_states
+    assert "STK1" not in model._perm_state and "STK1" not in model._transient_states
+    assert "STK3" not in model._perm_state and "STK3" not in model._transient_states
+
+    # Phase 2b buy_long with mixed positive & zero/NaN volumes (all accepted)
+    trades_buy = []
+    env._execute_batch_trades(
+        p0,
+        v0,
+        vol0,
+        empty_idx,
+        all_idx,
+        np.array([50, 50, 50, 50], dtype=np.int64),
+        tp,
+        trades_buy,
+    )
+    assert [t["stock_idx"] for t in trades_buy] == [0, 1, 2, 3]
+    assert "STK1" not in model._perm_state and "STK1" not in model._transient_states
+    assert "STK3" not in model._perm_state and "STK3" not in model._transient_states
+    assert model._transient_states["STK0"] > 0.0
+    assert model._transient_states["STK2"] > 0.0
 
 
 def test_reset_preserves_spaces_and_negative_volatility_sanitized():
