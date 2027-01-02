@@ -120,9 +120,14 @@ class PortfolioOptimizationImpactEnv(gym.Env):
         )
         self.initial_portfolio_state = initial_portfolio_state
 
-        self._has_try_batch_impact = hasattr(
-            self.impact_model, "try_apply_trades_batch"
-        ) and hasattr(self.impact_model, "register_symbols")
+        self._has_try_batch_impact = (
+            bool(getattr(self.impact_model, "_supports_vectorized_batch", False))
+            and type(self.impact_model).try_apply_trades_batch
+            is not ImpactModel.try_apply_trades_batch
+            and type(self.impact_model).preview_trades_batch
+            is not ImpactModel.preview_trades_batch
+            and hasattr(self.impact_model, "register_symbols")
+        )
         self._symbol_indices: Optional[np.ndarray] = None
         self._bound_reset_gen: int = -1
         self._bind_impact_model()
@@ -297,8 +302,11 @@ class PortfolioOptimizationImpactEnv(gym.Env):
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Scale integer buy shares uniformly so notional + impact <= avail_cash.
 
-        Uses permutation-invariant scalar bisection over ``scale in [0, 1]``
-        so the resulting buy allocation is independent of stock ordering.
+        Uses permutation-invariant scalar bisection over ``scale in [s_guess, 1.0]``
+        so the resulting buy allocation is independent of stock ordering. Because
+        superlinear impact makes ``s_guess = avail_cash / full_outlay`` a lower
+        bound on the affordable scale, ``floor(buy_shares * s_guess) == 0`` does
+        not abort the search.
         """
         if avail_cash <= 0.0 or full_outlay <= 0.0:
             return np.zeros_like(buy_shares), np.zeros(
@@ -306,8 +314,11 @@ class PortfolioOptimizationImpactEnv(gym.Env):
             )
 
         s_guess = min(1.0, avail_cash / full_outlay)
-        lo = 0.0
+        lo = s_guess
         hi = 1.0
+        best_shares = np.zeros_like(buy_shares)
+        lo_cand = best_shares
+        hi_cand = buy_shares
 
         cand = np.floor(buy_shares * s_guess).astype(np.int64)
         if cand.any():
@@ -320,18 +331,11 @@ class PortfolioOptimizationImpactEnv(gym.Env):
             )
             c_outlay = float(np.dot(cand, buy_prices) + c_costs.sum())
             if c_outlay <= avail_cash:
-                lo = s_guess
                 best_shares = cand
-            else:
-                hi = s_guess
-                best_shares = np.zeros_like(buy_shares)
-        else:
-            return np.zeros_like(buy_shares), np.zeros(
-                buy_shares.shape[0], dtype=np.float64
-            )
+                lo_cand = cand
+                if np.array_equal(cand, buy_shares):
+                    hi = lo
 
-        lo_cand = best_shares
-        hi_cand = buy_shares
         for _ in range(20):
             if hi - lo <= 1e-9 or np.array_equal(lo_cand, hi_cand):
                 break
@@ -344,8 +348,9 @@ class PortfolioOptimizationImpactEnv(gym.Env):
                 lo = mid
                 continue
             if not mid_cand.any():
-                hi = mid
-                hi_cand = mid_cand
+                # All-zero buy shares cost $0 <= avail_cash, so mid is too small
+                lo = mid
+                lo_cand = mid_cand
                 continue
             m_costs, _ = self.impact_model.preview_trades_batch(
                 mid_cand.astype(np.float64),
@@ -381,6 +386,54 @@ class PortfolioOptimizationImpactEnv(gym.Env):
                 buy_shares.shape[0], dtype=np.float64
             )
         return best_shares, final_costs
+
+    def _apply_custom_buy_with_budget(
+        self,
+        sym: str,
+        shares: int,
+        price: float,
+        volatility: float,
+        volume: float,
+        avail_cash: float,
+    ) -> Tuple[int, float]:
+        """Execute a custom-model buy within ``avail_cash`` without leaking impact on rejection."""
+        if shares <= 0 or price <= 0.0 or avail_cash <= 0.0:
+            return 0, 0.0
+
+        max_notional_shares = int(avail_cash // price)
+        if max_notional_shares <= 0:
+            return 0, 0.0
+        cur_shares = min(shares, max_notional_shares)
+
+        perm_state = self.impact_model._perm_state
+
+        def _try_once(qty: int) -> Tuple[bool, float]:
+            was_active = sym in perm_state
+            prev_val = perm_state.get(sym, 0.0) if was_active else None
+            res = self.impact_model.apply_trade(qty, price, volatility, volume, sym)
+            outlay = qty * price + res.cost
+            if outlay <= avail_cash:
+                return True, res.cost
+            # Roll back permanent impact for rejected buy attempt
+            if was_active:
+                perm_state[sym] = prev_val
+            else:
+                perm_state.pop(sym, None)
+            return False, outlay
+
+        ok, outlay_or_cost = _try_once(cur_shares)
+        if ok:
+            return cur_shares, outlay_or_cost
+
+        # One linear downsize attempt using the realized cost ratio
+        if outlay_or_cost > 0.0:
+            scaled = int(np.floor(cur_shares * (avail_cash / outlay_or_cost)))
+            if 0 < scaled < cur_shares:
+                ok2, cost2 = _try_once(scaled)
+                if ok2:
+                    return scaled, cost2
+
+        return 0, 0.0
 
     # ── Step ──────────────────────────────────────────────────────────
 
@@ -633,55 +686,38 @@ class PortfolioOptimizationImpactEnv(gym.Env):
                 )
 
             if buy_idx.size > 0 and self._cash_balance > 0.0:
-                if hasattr(self.impact_model, "preview_trades_batch"):
-                    b_prices = safe_prices[buy_idx]
-                    b_vols = safe_volatility[buy_idx]
-                    b_volumes = safe_volume[buy_idx]
-                    est_costs, _ = self.impact_model.preview_trades_batch(
-                        trades_in_shares[buy_idx].astype(np.float64),
-                        b_prices,
-                        b_vols,
-                        b_volumes,
-                        symbols=[self.stock_symbols[int(i)] for i in buy_idx],
-                    )
-                    full_outlay = float(
-                        np.dot(trades_in_shares[buy_idx], b_prices) + est_costs.sum()
-                    )
-                    if full_outlay <= self._cash_balance:
-                        scale = 1.0
-                    else:
-                        scale = min(1.0, self._cash_balance / full_outlay)
-                else:
-                    scale = 1.0
+                b_prices = safe_prices[buy_idx]
+                buy_notional_sum = float(np.dot(trades_in_shares[buy_idx], b_prices))
+                scale = (
+                    min(1.0, self._cash_balance / buy_notional_sum)
+                    if buy_notional_sum > self._cash_balance and buy_notional_sum > 0.0
+                    else 1.0
+                )
 
                 for i_np in buy_idx:
                     i = int(i_np)
-                    ts = int(np.floor(trades_in_shares[i] * scale))
-                    if ts <= 0 or self._cash_balance <= 0.0:
-                        continue
+                    if self._cash_balance <= 0.0:
+                        break
                     p_i = float(safe_prices[i])
-                    if ts * p_i > self._cash_balance:
-                        ts = int(self._cash_balance // p_i)
-                        if ts <= 0:
-                            continue
-                    res = self.impact_model.apply_trade(
-                        ts,
+                    ts, cost_i = self._apply_custom_buy_with_budget(
+                        self.stock_symbols[i],
+                        int(np.floor(trades_in_shares[i] * scale)),
                         p_i,
                         float(safe_volatility[i]),
                         float(safe_volume[i]),
-                        self.stock_symbols[i],
+                        self._cash_balance,
                     )
-                    notional = ts * p_i
-                    if notional + res.cost > self._cash_balance:
+                    if ts <= 0:
                         continue
+                    notional = ts * p_i
                     pov = ts / float(safe_volume[i]) if safe_volume[i] > 0.0 else 0.0
                     self._cash_balance = max(
-                        0.0, self._cash_balance - (notional + res.cost)
+                        0.0, self._cash_balance - (notional + cost_i)
                     )
                     self.holdings[i] += ts
                     total_buy_value += notional
                     total_traded_value += notional
-                    total_impact_cost += res.cost
+                    total_impact_cost += cost_i
                     trades.append(
                         {
                             "stock_idx": i,

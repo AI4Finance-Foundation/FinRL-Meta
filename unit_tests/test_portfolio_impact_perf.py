@@ -264,3 +264,216 @@ def test_portfolio_impact_env_handles_zero_nan_prices_volumes_and_custom_model()
     # Non-positive / NaN price stocks (1 and 2) must have zero trades on day 1
     traded_idx = {t["stock_idx"] for t in info["trades"]}
     assert traded_idx == {0}
+
+
+def test_stateful_custom_impact_model_exact_once_and_rollback():
+    class StatefulCustomModel(ImpactModel):
+        def __init__(self):
+            super().__init__(perm_half_life_days=5.0)
+            self.apply_calls = 0
+
+        def apply_trade(self, trade_size, price, volatility, volume, symbol):
+            self.apply_calls += 1
+            shift = 0.01 * trade_size * price / max(volume, 1.0)
+            cost = 0.5 * abs(shift) * abs(trade_size)
+            self._perm_state[symbol] += shift
+            return TradeImpact(cost=cost, price_shift=shift)
+
+    # Base ImpactModel must never silently mutate on preview_trades_batch
+    m = StatefulCustomModel()
+    with pytest.raises(NotImplementedError):
+        m.preview_trades_batch(
+            np.array([10.0]),
+            np.array([100.0]),
+            np.array([0.02]),
+            np.array([1e5]),
+            symbols=["S0"],
+        )
+    assert len(m._perm_state) == 0
+
+    # 1) Fully affordable buy applies exact 1x permanent impact
+    prices = np.array([[100.0, 100.0], [100.0, 100.0]], dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e5)
+    cfg["tic_list"] = ["S0", "S1"]
+    model_ok = StatefulCustomModel()
+    env_ok = PortfolioOptimizationImpactEnv(
+        cfg, initial_amount=10_000.0, impact_model=model_ok
+    )
+    assert not env_ok._has_try_batch_impact
+    env_ok.reset()
+    _, _, _, _, info_ok = env_ok.step(
+        np.array([-100.0, 100.0, -100.0], dtype=np.float32)
+    )
+    assert len(info_ok["trades"]) == 1
+    qty = int(info_ok["trades"][0]["shares"])
+    ref_m = StatefulCustomModel()
+    ref_res = ref_m.apply_trade(qty, 100.0, 0.02, 1e5, "S0")
+    ref_m.end_day("2024-01-02")
+    assert model_ok.get_perm_state("S0") == pytest.approx(
+        ref_m.get_perm_state("S0"), rel=1e-12
+    )
+    assert ref_res.price_shift > 0.0
+    assert model_ok.get_perm_state("S1") == 0.0
+
+    # 2) Rejected buy (notional fits cash, but superlinear impact exceeds cash) leaks 0 impact
+    class ProhibitiveImpactModel(StatefulCustomModel):
+        def apply_trade(self, trade_size, price, volatility, volume, symbol):
+            self.apply_calls += 1
+            # Fee larger than the entire cash budget
+            cost = 1e6 * abs(trade_size)
+            shift = 5.0
+            self._perm_state[symbol] += shift
+            return TradeImpact(cost=cost, price_shift=shift)
+
+    model_rej = ProhibitiveImpactModel()
+    env_rej = PortfolioOptimizationImpactEnv(
+        cfg, initial_amount=1_000.0, impact_model=model_rej
+    )
+    env_rej.reset()
+    _, _, _, _, info_rej = env_rej.step(
+        np.array([-100.0, 100.0, -100.0], dtype=np.float32)
+    )
+    assert info_rej["trades"] == []
+    assert len(model_rej._perm_state) == 0
+    assert model_rej.get_perm_state("S0") == 0.0
+
+
+def test_fit_buys_to_cash_zero_guess_and_non_inverted_bound():
+    prices = np.array([[100.0, 100.0], [100.0, 100.0]], dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e6)
+    cfg["tic_list"] = ["S0", "S1"]
+    model = SqrtImpactModel()
+    env = PortfolioOptimizationImpactEnv(
+        cfg, initial_amount=10_000.0, impact_model=model
+    )
+    env.reset()
+
+    # Case A: superlinear impact makes full_outlay([2,2]) >> 2 * outlay([1,1]), so
+    # avail = 0.48 * full_outlay([2,2]) >> outlay([1,1]) while floor([2,2] * 0.48) == [0,0]
+    buy_shares = np.array([2, 2], dtype=np.int64)
+    b_prices_hi = np.array([1.0, 1.0], dtype=np.float64)
+    b_vols = np.array([2.0, 2.0], dtype=np.float64)
+    b_vols_arr = np.array([1.0, 1.0], dtype=np.float64)
+    sym_idx = np.array([0, 1], dtype=np.intp)
+    full_costs_hi, _ = model.preview_trades_batch(
+        buy_shares.astype(np.float64),
+        b_prices_hi,
+        b_vols,
+        b_vols_arr,
+        symbol_indices=sym_idx,
+    )
+    full_outlay_hi = float(np.dot(buy_shares, b_prices_hi) + full_costs_hi.sum())
+    one_costs_hi, _ = model.preview_trades_batch(
+        np.array([1.0, 1.0]),
+        b_prices_hi,
+        b_vols,
+        b_vols_arr,
+        symbol_indices=sym_idx,
+    )
+    one_outlay_hi = float(np.dot([1, 1], b_prices_hi) + one_costs_hi.sum())
+    avail = 0.48 * full_outlay_hi
+    assert avail > one_outlay_hi
+    assert not np.floor(buy_shares * (avail / full_outlay_hi)).any()
+
+    exec_shares, exec_costs = env._fit_buys_to_cash(
+        buy_shares, b_prices_hi, b_vols, b_vols_arr, sym_idx, avail, full_outlay_hi
+    )
+    np.testing.assert_array_equal(exec_shares, np.array([1, 1], dtype=np.int64))
+    np.testing.assert_allclose(exec_costs, one_costs_hi, rtol=1e-12)
+
+    # Case B: non-inverted bound — buy_shares=[1, 0], s_guess=0.48 -> must find [1, 0]
+    one_share = np.array([1, 0], dtype=np.int64)
+    one_full_costs, _ = model.preview_trades_batch(
+        one_share.astype(np.float64),
+        b_prices_hi,
+        b_vols,
+        b_vols_arr,
+        symbol_indices=sym_idx,
+    )
+    one_full_outlay = float(np.dot(one_share, b_prices_hi) + one_full_costs.sum())
+    exec_b, _ = env._fit_buys_to_cash(
+        one_share,
+        b_prices_hi,
+        b_vols,
+        b_vols_arr,
+        sym_idx,
+        0.48 * one_full_outlay,
+        one_full_outlay,
+    )
+    np.testing.assert_array_equal(exec_b, np.array([1, 0], dtype=np.int64))
+
+
+def test_duplicate_symbols_register_commit_and_ow_batch_parity():
+    # 1) register_symbols with duplicates must preserve 1-to-1 _idx_to_symbol bijection
+    m_dup = SqrtImpactModel()
+    idx = m_dup.register_symbols(["A", "B", "A"])
+    assert idx[0] == idx[2]
+    assert len(m_dup._idx_to_symbol) == len(set(m_dup._idx_to_symbol)) == 2
+    m_dup.apply_trades_batch(
+        np.array([100.0, 50.0, 100.0]),
+        np.array([100.0, 100.0, 100.0]),
+        np.array([0.02, 0.02, 0.02]),
+        np.array([1e5, 1e5, 1e5]),
+        symbol_indices=idx,
+    )
+    assert len(m_dup._perm_state) == m_dup._perm_active_count == 2
+
+    # 2) OWImpactModel duplicate symbol_indices in one batch matches sequential apply_trade
+    ow_batch = OWImpactModel()
+    ow_seq = OWImpactModel()
+    dup_idx = ow_batch.register_symbols(["A", "B", "A"])
+    trades = np.array([1000.0, -500.0, 400.0])
+    prices = np.array([100.0, 80.0, 100.0])
+    vols = np.array([0.02, 0.03, 0.02])
+    vols_v = np.array([1e5, 0.0, 1e5])  # mix positive and zero volume
+
+    b_costs, b_shifts = ow_batch.apply_trades_batch(
+        trades, prices, vols, vols_v, symbol_indices=dup_idx
+    )
+    s_costs = np.zeros(3)
+    s_shifts = np.zeros(3)
+    syms = ["A", "B", "A"]
+    for i in range(3):
+        res = ow_seq.apply_trade(trades[i], prices[i], vols[i], vols_v[i], syms[i])
+        s_costs[i] = res.cost
+        s_shifts[i] = res.price_shift
+
+    np.testing.assert_allclose(b_costs, s_costs, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(b_shifts, s_shifts, rtol=1e-12, atol=1e-12)
+    assert ow_batch.get_perm_state("A") == pytest.approx(
+        ow_seq.get_perm_state("A"), rel=1e-12
+    )
+    assert ow_batch._transient_states["A"] == pytest.approx(
+        ow_seq._transient_states["A"], rel=1e-12
+    )
+    assert len(ow_batch._perm_state) == ow_batch._perm_active_count
+    assert len(ow_batch._transient_states) == ow_batch._transient_active_count
+
+
+def test_get_impact_history_after_expanding_registered_symbols():
+    m = SqrtImpactModel()
+    m.register_symbols(["A", "B"])
+    m.apply_trades_batch(
+        np.array([100.0, 200.0]),
+        np.array([100.0, 100.0]),
+        np.array([0.02, 0.02]),
+        np.array([1e5, 1e5]),
+        symbols=["A", "B"],
+    )
+    m.end_day("2021-01-01")
+
+    # Expand registered symbols after an earlier end_day()
+    m.register_symbols(["A", "B", "C"])
+    m.apply_trades_batch(
+        np.array([100.0, 200.0, 300.0]),
+        np.array([100.0, 100.0, 100.0]),
+        np.array([0.02, 0.02, 0.02]),
+        np.array([1e5, 1e5, 1e5]),
+        symbol_indices=np.array([0, 1, 2], dtype=np.intp),
+    )
+    m.end_day("2021-01-02")
+
+    hist = m.get_impact_history()
+    assert len(hist) == 2 + 3
+    assert hist[hist["date"] == "2021-01-01"]["symbol"].tolist() == ["A", "B"]
+    assert hist[hist["date"] == "2021-01-02"]["symbol"].tolist() == ["A", "B", "C"]

@@ -159,6 +159,7 @@ class _StateArrayView:
 
 class ImpactModel(ABC):
     _DEFAULT_CAPACITY = 64
+    _supports_vectorized_batch: bool = False
 
     def __init__(self, perm_half_life_days: float = 5.0):
         """
@@ -196,6 +197,7 @@ class ImpactModel(ABC):
         self._used_count: int = 0
         self._perm_active_count: int = 0
         self._registered_symbols: Optional[List[str]] = None
+        self._registered_tuple: Optional[Tuple[str, ...]] = None
         self._registered_count: int = 0
         self._registered_dense: bool = False
         self._reset_generation: int = 0
@@ -247,6 +249,15 @@ class ImpactModel(ABC):
         self._registered_dense = False
         return idx
 
+    @staticmethod
+    def _indices_are_unique(idx: np.ndarray) -> bool:
+        n = idx.size
+        if n <= 1:
+            return True
+        if bool(np.all(idx[1:] > idx[:-1])):
+            return True
+        return int(np.unique(idx).size) == n
+
     def register_symbols(self, symbols: List[str]) -> np.ndarray:
         """Pre-register an ordered list of symbols for contiguous vector indexing.
 
@@ -258,22 +269,25 @@ class ImpactModel(ABC):
         Returns
         -------
         np.ndarray
-            Contiguous integer index array mapping each symbol to its slot.
+            Integer index array mapping each symbol to its slot.
         """
         n = len(symbols)
         if n == 0:
             self._registered_symbols = symbols
+            self._registered_tuple = ()
             self._registered_count = 0
             self._registered_dense = True
             return np.empty(0, dtype=np.intp)
 
-        if self._used_count == 0:
+        has_no_dups = len(set(symbols)) == n
+        if self._used_count == 0 and has_no_dups:
             self._ensure_capacity(n)
             for i, sym in enumerate(symbols):
                 self._symbol_to_idx[sym] = i
                 self._idx_to_symbol.append(sym)
             self._used_count = n
             self._registered_symbols = symbols
+            self._registered_tuple = tuple(symbols)
             self._registered_count = n
             self._registered_dense = True
             return np.arange(n, dtype=np.intp)
@@ -284,9 +298,11 @@ class ImpactModel(ABC):
             indices[i] = idx
         self._ensure_capacity(self._used_count)
         self._registered_symbols = symbols
+        self._registered_tuple = tuple(symbols)
         self._registered_count = n
         self._registered_dense = bool(
-            np.array_equal(indices, np.arange(n, dtype=np.intp))
+            has_no_dups
+            and np.array_equal(indices, np.arange(n, dtype=np.intp))
             and self._used_count == n
         )
         return indices
@@ -296,26 +312,36 @@ class ImpactModel(ABC):
         symbols: Optional[Sequence[str]],
         symbol_indices: Optional[np.ndarray],
         n: int,
+        create_missing: bool = True,
     ) -> Tuple[np.ndarray, bool]:
         if symbol_indices is not None:
             idx = np.asarray(symbol_indices, dtype=np.intp)
-            if idx.size > 0:
+            unique = self._indices_are_unique(idx)
+            if create_missing and idx.size > 0:
                 self._ensure_capacity(int(idx.max()) + 1)
-            return idx, True
+            return idx, unique
         if (
             symbols is not None
             and symbols is self._registered_symbols
             and self._registered_dense
             and len(symbols) == n
         ):
-            self._ensure_capacity(self._registered_count)
+            if create_missing:
+                self._ensure_capacity(self._registered_count)
             return np.arange(n, dtype=np.intp), True
         if symbols is None:
             raise ValueError("Either symbols or symbol_indices must be provided.")
         idx = np.empty(n, dtype=np.intp)
-        for i, sym in enumerate(symbols):
-            idx[i] = self._get_or_create_slot(sym)
-        return idx, False
+        if create_missing:
+            for i, sym in enumerate(symbols):
+                idx[i] = self._get_or_create_slot(sym)
+        else:
+            to_idx = self._symbol_to_idx
+            for i, sym in enumerate(symbols):
+                slot = to_idx.get(sym)
+                idx[i] = -1 if slot is None else slot
+        unique = self._indices_are_unique(idx)
+        return idx, unique
 
     def _commit_perm_shifts(
         self,
@@ -333,9 +359,10 @@ class ImpactModel(ABC):
                 self._perm_active_count += int(newly_active.sum())
         else:
             np.add.at(self._perm_values, idx, price_shifts)
-            newly_active = ~self._perm_active[idx]
+            unique_slots = np.unique(idx)
+            newly_active = ~self._perm_active[unique_slots]
             if newly_active.any():
-                self._perm_active[idx] = True
+                self._perm_active[unique_slots] = True
                 self._perm_active_count += int(newly_active.sum())
 
     def preview_trades_batch(
@@ -348,25 +375,10 @@ class ImpactModel(ABC):
         symbol_indices: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Compute batch impact costs and shifts without mutating model state."""
-        n = len(trade_sizes)
-        costs = np.zeros(n, dtype=np.float64)
-        shifts = np.zeros(n, dtype=np.float64)
-        for i in range(n):
-            sym = (
-                symbols[i]
-                if symbols is not None
-                else self._idx_to_symbol[int(symbol_indices[i])]
-            )
-            res = self.apply_trade(
-                float(trade_sizes[i]),
-                float(prices[i]),
-                float(volatilities[i]),
-                float(volumes[i]),
-                sym,
-            )
-            costs[i] = res.cost
-            shifts[i] = res.price_shift
-        return costs, shifts
+        raise NotImplementedError(
+            f"{type(self).__name__} must override preview_trades_batch with a "
+            "non-mutating implementation to support vectorized batch preview."
+        )
 
     def apply_trades_batch(
         self,
@@ -412,16 +424,10 @@ class ImpactModel(ABC):
         Returns ``(committed, costs, price_shifts)``. When ``committed`` is
         ``False``, no internal state is mutated.
         """
-        costs, shifts = self.preview_trades_batch(
-            trade_sizes, prices, volatilities, volumes, symbol_indices=symbol_indices
+        raise NotImplementedError(
+            f"{type(self).__name__} must override try_apply_trades_batch with an "
+            "atomic implementation to support vectorized cash-constrained batching."
         )
-        outlay = float(np.dot(trade_sizes, prices) + costs.sum())
-        if outlay > cash_limit:
-            return False, costs, shifts
-        self.apply_trades_batch(
-            trade_sizes, prices, volatilities, volumes, symbol_indices=symbol_indices
-        )
-        return True, costs, shifts
 
     @abstractmethod
     def apply_trade(
@@ -491,8 +497,17 @@ class ImpactModel(ABC):
                 )
 
         if self._registered_dense and self._perm_active_count == self._registered_count:
+            reg_tuple = self._registered_tuple
+            if reg_tuple is None or len(reg_tuple) != self._registered_count:
+                reg_tuple = tuple(self._idx_to_symbol[: self._registered_count])
+                self._registered_tuple = reg_tuple
             self._impact_blocks.append(
-                (date_str, None, self._perm_values[: self._registered_count].copy())
+                (
+                    date_str,
+                    None,
+                    self._perm_values[: self._registered_count].copy(),
+                    reg_tuple,
+                )
             )
             return
 
@@ -503,7 +518,7 @@ class ImpactModel(ABC):
             active_idx = np.flatnonzero(self._perm_active[:n_used])
             syms = [self._idx_to_symbol[int(i)] for i in active_idx]
             vals = self._perm_values[active_idx].copy()
-        self._impact_blocks.append((date_str, syms, vals))
+        self._impact_blocks.append((date_str, syms, vals, None))
 
     def get_impact_history(self) -> pd.DataFrame:
         """
@@ -519,35 +534,31 @@ class ImpactModel(ABC):
             return pd.DataFrame(columns=["date", "symbol", "permanent_impact"])
 
         first_syms = blocks[0][1]
-        if first_syms is None:
-            n = self._registered_count
-            all_dense = all(b[1] is None for b in blocks)
-            if all_dense:
+        first_tuple = blocks[0][3]
+        if first_syms is None and first_tuple is not None:
+            n = len(first_tuple)
+            all_same_dense = all(b[1] is None and b[3] is first_tuple for b in blocks)
+            if all_same_dense:
                 n_blocks = len(blocks)
                 dates = list(
                     itertools.chain.from_iterable(
                         itertools.repeat(b[0], n) for b in blocks
                     )
                 )
-                symbols = self._idx_to_symbol[:n] * n_blocks
+                symbols = list(first_tuple) * n_blocks
                 vals = np.concatenate([b[2] for b in blocks])
                 return pd.DataFrame(
                     {"date": dates, "symbol": symbols, "permanent_impact": vals}
                 )
 
-        total_rows = 0
-        for _, syms, _ in blocks:
-            total_rows += self._registered_count if syms is None else len(syms)
-
         dates: List[str] = []
         symbols_list: List[str] = []
         vals_parts: List[np.ndarray] = []
-        reg_syms = self._idx_to_symbol[: self._registered_count]
 
-        for date_str, syms, vals in blocks:
-            if syms is None:
-                dates.extend([date_str] * self._registered_count)
-                symbols_list.extend(reg_syms)
+        for date_str, syms, vals, reg_tuple in blocks:
+            if syms is None and reg_tuple is not None:
+                dates.extend([date_str] * len(reg_tuple))
+                symbols_list.extend(reg_tuple)
             else:
                 dates.extend([date_str] * len(syms))
                 symbols_list.extend(syms)
@@ -572,9 +583,12 @@ class ImpactModel(ABC):
         self._used_count = 0
         self._perm_active_count = 0
         self._registered_symbols = None
+        self._registered_tuple = None
         self._registered_count = 0
         self._registered_dense = False
-        self._impact_blocks: List[Tuple[str, Optional[List[str]], np.ndarray]] = []
+        self._impact_blocks: List[
+            Tuple[str, Optional[List[str]], np.ndarray, Optional[Tuple[str, ...]]]
+        ] = []
         self._reset_generation += 1
 
     def get_perm_state(self, symbol: str) -> float:
@@ -656,6 +670,8 @@ class SqrtImpactModel(ImpactModel):
     Almgren, R., & Chriss, N. (2001). Optimal execution of portfolio transactions.
         *Journal of Risk*, 3(2), 5-39. (For historical context on the original model)
     """
+
+    _supports_vectorized_batch: bool = True
 
     def __init__(
         self,
@@ -806,7 +822,7 @@ class SqrtImpactModel(ImpactModel):
             self._commit_perm_shifts(
                 idx if valid is None else idx[valid],
                 shifts if valid is None else shifts[valid],
-                True,
+                self._indices_are_unique(idx),
             )
         return True, costs, shifts
 
@@ -871,6 +887,8 @@ class ACImpactModel(ImpactModel):
     Almgren, R., Thum, C., Hauptmann, E., & Li, H. (2005). Direct estimation of
         equity market impact. *Risk*, 18(7), 58-62.
     """
+
+    _supports_vectorized_batch: bool = True
 
     def __init__(
         self,
@@ -1043,7 +1061,7 @@ class ACImpactModel(ImpactModel):
             self._commit_perm_shifts(
                 idx if valid is None else idx[valid],
                 shifts if valid is None else shifts[valid],
-                True,
+                self._indices_are_unique(idx),
             )
         return True, costs, shifts
 
@@ -1099,6 +1117,8 @@ class OWImpactModel(ImpactModel):
     Gatheral, J. & Schied, A. (2013). Dynamical Models of Market Impact and
         Algorithms for Order Execution. Handbook on Systemic Risk, pp. 579–599.
     """
+
+    _supports_vectorized_batch: bool = True
 
     def __init__(
         self,
@@ -1238,6 +1258,8 @@ class OWImpactModel(ImpactModel):
         volatilities: np.ndarray,
         volumes: np.ndarray,
         idx: Optional[np.ndarray],
+        unique: bool = True,
+        ensure_capacity: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
         n = ts.shape[0]
         if n == 0:
@@ -1255,13 +1277,36 @@ class OWImpactModel(ImpactModel):
             temp_cost = ((1.0 - self.perm_fraction) * instant_impact_frac) * notional
 
             if idx is not None:
-                if idx.size > 0:
+                if ensure_capacity and idx.size > 0:
                     self._ensure_capacity(int(idx.max()) + 1)
                 decay = self._get_transient_decay()
-                prev_transient = self._transient_values[idx] * decay
-                trans_cost = prev_transient * notional
-                next_transient = prev_transient + instant_impact_frac
-                costs = perm_cost + temp_cost + trans_cost
+                if unique:
+                    if ensure_capacity:
+                        prev_transient = self._transient_values[idx] * decay
+                    else:
+                        prev_transient = np.where(
+                            idx >= 0,
+                            self._transient_values[np.maximum(idx, 0)] * decay,
+                            0.0,
+                        )
+                    trans_cost = prev_transient * notional
+                    next_transient = prev_transient + instant_impact_frac
+                    costs = perm_cost + temp_cost + trans_cost
+                else:
+                    costs = perm_cost + temp_cost
+                    next_transient = np.empty(n, dtype=np.float64)
+                    t_vals = self._transient_values
+                    sim_tr: Dict[int, float] = {}
+                    for k in range(n):
+                        slot = int(idx[k])
+                        if slot in sim_tr:
+                            prev_t = sim_tr[slot] * decay
+                        else:
+                            prev_t = 0.0 if slot < 0 else float(t_vals[slot]) * decay
+                        costs[k] += prev_t * notional[k]
+                        next_t = prev_t + float(instant_impact_frac[k])
+                        sim_tr[slot] = next_t
+                        next_transient[k] = next_t
             else:
                 costs = perm_cost + temp_cost
                 next_transient = None
@@ -1286,18 +1331,41 @@ class OWImpactModel(ImpactModel):
         notional = abs_ts * p_v
         perm_cost = 0.5 * np.abs(shifts[valid]) * abs_ts
         temp_cost = ((1.0 - self.perm_fraction) * instant_impact_frac) * notional
+        costs[valid] = perm_cost + temp_cost
 
         next_transient: Optional[np.ndarray] = None
         if idx is not None:
-            if idx.size > 0:
+            if ensure_capacity and idx.size > 0:
                 self._ensure_capacity(int(idx.max()) + 1)
             decay = self._get_transient_decay()
-            prev_transient = self._transient_values[idx[valid]] * decay
-            trans_cost = prev_transient * notional
-            next_transient = prev_transient + instant_impact_frac
-            costs[valid] = perm_cost + temp_cost + trans_cost
-        else:
-            costs[valid] = perm_cost + temp_cost
+            if unique:
+                if ensure_capacity:
+                    prev_transient = self._transient_values[idx[valid]] * decay
+                else:
+                    idx_v = idx[valid]
+                    prev_transient = np.where(
+                        idx_v >= 0,
+                        self._transient_values[np.maximum(idx_v, 0)] * decay,
+                        0.0,
+                    )
+                trans_cost = prev_transient * notional
+                next_transient = prev_transient + instant_impact_frac
+                costs[valid] += trans_cost
+            else:
+                next_transient = np.empty(ts_v.shape[0], dtype=np.float64)
+                t_vals = self._transient_values
+                sim_tr = {}
+                valid_positions = np.flatnonzero(valid)
+                for j, k in enumerate(valid_positions):
+                    slot = int(idx[k])
+                    if slot in sim_tr:
+                        prev_t = sim_tr[slot] * decay
+                    else:
+                        prev_t = 0.0 if slot < 0 else float(t_vals[slot]) * decay
+                    costs[k] += prev_t * notional[j]
+                    next_t = prev_t + float(instant_impact_frac[j])
+                    sim_tr[slot] = next_t
+                    next_transient[j] = next_t
         return costs, shifts, valid, next_transient
 
     def _commit_ow_batch(
@@ -1347,12 +1415,12 @@ class OWImpactModel(ImpactModel):
         p = np.asarray(prices, dtype=np.float64)
         sig = np.asarray(volatilities, dtype=np.float64)
         v = np.asarray(volumes, dtype=np.float64)
-        idx = (
-            np.asarray(symbol_indices, dtype=np.intp)
-            if symbol_indices is not None
-            else self._resolve_symbol_indices(symbols, None, ts.shape[0])[0]
+        idx, unique = self._resolve_symbol_indices(
+            symbols, symbol_indices, ts.shape[0], create_missing=False
         )
-        costs, shifts, _, _ = self._compute_batch(ts, p, sig, v, idx)
+        costs, shifts, _, _ = self._compute_batch(
+            ts, p, sig, v, idx, unique=unique, ensure_capacity=False
+        )
         return costs, shifts
 
     def apply_trades_batch(
@@ -1369,10 +1437,10 @@ class OWImpactModel(ImpactModel):
         sig = np.asarray(volatilities, dtype=np.float64)
         v = np.asarray(volumes, dtype=np.float64)
         full_idx, unique = self._resolve_symbol_indices(
-            symbols, symbol_indices, ts.shape[0]
+            symbols, symbol_indices, ts.shape[0], create_missing=True
         )
         costs, shifts, valid, next_transient = self._compute_batch(
-            ts, p, sig, v, full_idx
+            ts, p, sig, v, full_idx, unique=unique, ensure_capacity=True
         )
         if valid is None or valid.any():
             self._commit_ow_batch(full_idx, shifts, next_transient, valid, unique)
@@ -1392,12 +1460,15 @@ class OWImpactModel(ImpactModel):
         sig = np.asarray(volatilities, dtype=np.float64)
         v = np.asarray(volumes, dtype=np.float64)
         idx = np.asarray(symbol_indices, dtype=np.intp)
-        costs, shifts, valid, next_transient = self._compute_batch(ts, p, sig, v, idx)
+        unique = self._indices_are_unique(idx)
+        costs, shifts, valid, next_transient = self._compute_batch(
+            ts, p, sig, v, idx, unique=unique, ensure_capacity=True
+        )
         outlay = float(np.dot(ts, p) + costs.sum())
         if outlay > cash_limit:
             return False, costs, shifts
         if valid is None or valid.any():
-            self._commit_ow_batch(idx, shifts, next_transient, valid, True)
+            self._commit_ow_batch(idx, shifts, next_transient, valid, unique)
         return True, costs, shifts
 
 
@@ -1409,6 +1480,8 @@ class BaselineImpactModel(ImpactModel):
     sophisticated models like Almgren-Chriss. It assumes a fixed transaction
     cost of 0.10% of the trade's notional value and no permanent impact.
     """
+
+    _supports_vectorized_batch: bool = True
 
     def __init__(self, basis_points=10, perm_half_life_days: float = 5.0):
         super().__init__(perm_half_life_days=perm_half_life_days)
