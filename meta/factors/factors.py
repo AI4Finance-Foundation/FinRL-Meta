@@ -1,83 +1,184 @@
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 import pandas as pd
-import scipy
-import statsmodels.api as sm
+import scipy.stats
 
 
 def filter_Nan(df):
     """
     各特征NaN的个数
     """
-    naCount_dict = {}
-    for col in df.columns.values:
-        if df[col].dtypes == float:
-            naCount_dict[col] = len(np.where(np.isnan(df[col]).values)[0])
-    for i in naCount_dict:
-        if naCount_dict[i] > df.shape[0] / 10:
-            print(i, naCount_dict[i])
-    return naCount_dict
+    na_counts = df.isna().sum()
+    na_count_dict = {
+        col: int(na_counts[col])
+        for col, dt in zip(df.columns, df.dtypes)
+        if pd.api.types.is_float_dtype(dt)
+    }
+    threshold = df.shape[0] / 10
+    for col, count in na_count_dict.items():
+        if count > threshold:
+            print(col, count)
+    return na_count_dict
 
 
 def del_Nan(data, columns):
     """
     保留指定因子, 并从中去除含有NaN的项
     """
-    df = data[columns]
-    df.dropna(axis=1, how="all", inplace=True)
-    df.dropna(axis=0, how="any", inplace=True)
-    return df
+    return data[columns].dropna(axis=1, how="all").dropna(axis=0, how="any")
+
+
+def _extract_clean_corr_matrix(df_, target):
+    """Extracts finite float factor columns and target without mutating df_."""
+    float_cols = [
+        col
+        for col, dt in zip(df_.columns, df_.dtypes)
+        if col not in ("alpha084", "alpha191-017") and pd.api.types.is_float_dtype(dt)
+    ]
+    if not float_cols or len(df_) == 0:
+        return [], None, None
+
+    x_ro = df_[float_cols].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    y_ro = df_[target].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+
+    finite_x = np.isfinite(x_ro)
+    valid_cols = np.any(finite_x, axis=0)
+    if not np.any(valid_cols):
+        return [], None, None
+
+    kept_cols = [col for col, keep in zip(float_cols, valid_cols) if keep]
+    x_valid = x_ro if np.all(valid_cols) else x_ro[:, valid_cols]
+    if np.all(finite_x[:, valid_cols]) and np.all(np.isfinite(y_ro)):
+        return kept_cols, x_valid, y_ro
+
+    x_sub = np.where(finite_x[:, valid_cols], x_valid, np.nan)
+    y_sub = np.where(np.isfinite(y_ro), y_ro, np.nan)
+    valid_rows = (~np.isnan(y_sub)) & (~np.any(np.isnan(x_sub), axis=1))
+    return kept_cols, x_sub[valid_rows], y_sub[valid_rows]
 
 
 def pearson_corr(df_, target):
     """
     计算因子与目标值的皮尔逊系数相关性
     """
-    Pearson_dict = {}
-    df_.replace([np.inf, -np.inf], np.nan, inplace=True)
-    df = df_.dropna(axis=1, how="all")
-    df = df_.dropna(axis=0, how="any")
-    for i in df.columns.values:
-        if (
-            (type(df[i].values[-1]) == float or type(df[i].values[-1]) == np.float64)
-            and i != "alpha084"
-            and i != "alpha191-017"
-        ):
-            Pearson_dict[i] = scipy.stats.pearsonr(df[target].values, df[i].values)[0]
+    kept_cols, x_mat, y_vec = _extract_clean_corr_matrix(df_, target)
+    n_cols = len(kept_cols)
+    if n_cols == 0:
+        return pd.DataFrame(columns=[0])
 
-    df_Pearson = pd.DataFrame(data=Pearson_dict, index=[0]).T
-    return abs(df_Pearson).sort_values(by=[0], ascending=False)
+    n_rows = len(y_vec)
+    if n_rows < 2:
+        return pd.DataFrame(
+            data=np.full(n_cols, np.nan, dtype=np.float64),
+            index=kept_cols,
+            columns=[0],
+        )
+
+    yc = y_vec - y_vec.mean()
+    y_norm = float(np.linalg.norm(yc))
+    corrs = np.full(n_cols, np.nan, dtype=np.float64)
+    if y_norm > 0.0 and not np.all(y_vec == y_vec[0]):
+        chunk = max(1, min(n_cols, 65536 // max(1, n_rows)))
+        for start in range(0, n_cols, chunk):
+            end = min(start + chunk, n_cols)
+            xb = x_mat[:, start:end]
+            is_const = np.all(xb == xb[0:1, :], axis=0)
+            if np.all(is_const):
+                continue
+            xc = xb - xb.mean(axis=0, keepdims=True)
+            num = yc @ xc
+            den = np.linalg.norm(xc, axis=0) * y_norm
+            with np.errstate(divide="ignore", invalid="ignore"):
+                res = np.abs(num / den)
+            if np.any(is_const):
+                res[is_const] = np.nan
+            corrs[start:end] = res
+
+    df_pearson = pd.DataFrame(data=corrs, index=kept_cols, columns=[0])
+    return df_pearson.sort_values(by=[0], ascending=False)
 
 
 def spearmanr_corr(df_, target):
     """
     计算因子与目标值的斯皮尔曼系数相关性
     """
-    Spearmanr_dict = {}
-    df_.replace([np.inf, -np.inf], np.nan, inplace=True)
-    df = df_.dropna(axis=1, how="all")
-    df = df_.dropna(axis=0, how="any")
-    for i in df.columns.values:
-        if (
-            (type(df[i].values[-1]) == float or type(df[i].values[-1]) == np.float64)
-            and i != "alpha084"
-            and i != "alpha191-017"
-        ):
-            Spearmanr_dict[i] = scipy.stats.spearmanr(df[target].values, df[i].values)[
-                0
-            ]
+    kept_cols, x_mat, y_vec = _extract_clean_corr_matrix(df_, target)
+    n_cols = len(kept_cols)
+    if n_cols == 0:
+        return pd.DataFrame(columns=[0])
 
-    df_Spearmanr = pd.DataFrame(data=Spearmanr_dict, index=[0]).T
-    return abs(df_Spearmanr).sort_values(by=[0], ascending=False)
+    n_rows = len(y_vec)
+    if n_rows < 2:
+        return pd.DataFrame(
+            data=np.full(n_cols, np.nan, dtype=np.float64),
+            index=kept_cols,
+            columns=[0],
+        )
+
+    yr = scipy.stats.rankdata(y_vec, method="average")
+    yc = yr - yr.mean()
+    y_norm = float(np.linalg.norm(yc))
+    x_mean = 0.5 * (n_rows + 1.0)
+    x_ss = n_rows * (n_rows * n_rows - 1.0) / 12.0
+    ranks_c = np.arange(1, n_rows + 1, dtype=np.float64) - x_mean
+    denom_no_tie = float(np.sqrt(x_ss)) * y_norm
+
+    corrs = np.full(n_cols, np.nan, dtype=np.float64)
+    if y_norm > 0.0:
+        xt = np.ascontiguousarray(x_mat.T)
+        chunk = max(1, min(n_cols, 65536 // max(1, n_rows)))
+        for start in range(0, n_cols, chunk):
+            end = min(start + chunk, n_cols)
+            xb = xt[start:end]
+            ord_blk = np.argsort(xb, axis=1, kind="quicksort")
+            sv_blk = np.take_along_axis(xb, ord_blk, axis=1)
+            has_ties = np.any(sv_blk[:, 1:] == sv_blk[:, :-1], axis=1)
+            for local_i in range(end - start):
+                col_i = start + local_i
+                if not has_ties[local_i]:
+                    corrs[col_i] = abs(
+                        float(yr[ord_blk[local_i]] @ ranks_c) / denom_no_tie
+                    )
+                else:
+                    xr = scipy.stats.rankdata(xb[local_i], method="average")
+                    xrc = xr - xr.mean()
+                    x_norm = float(np.linalg.norm(xrc))
+                    if x_norm > 0.0:
+                        corrs[col_i] = abs(float(np.dot(xrc, yc)) / (x_norm * y_norm))
+
+    df_spearman = pd.DataFrame(data=corrs, index=kept_cols, columns=[0])
+    return df_spearman.sort_values(by=[0], ascending=False)
 
 
 def series_sum(S, N):  # 对序列求N天累计和，返回序列    N=0对序列所有依次求和
-    return (
-        pd.Series(S).rolling(N).sum().values if N > 0 else pd.Series(S).cumsum().values
-    )
+    if N > 0:
+        return pd.Series(S).rolling(N).sum().values
+    arr = np.asarray(S, dtype=np.float64)
+    if not np.isnan(arr).any():
+        return np.cumsum(arr)
+    return pd.Series(S).cumsum().values
 
 
 def ref(S, N=1):  # 对序列整体下移动N,返回序列(shift后会产生NAN)
-    return pd.Series(S).shift(N).values
+    if isinstance(S, pd.Series) and isinstance(
+        S.dtype, pd.api.extensions.ExtensionDtype
+    ):
+        return S.shift(N).values
+    arr = np.asarray(S)
+    n = len(arr)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if N == 0:
+        return arr.copy()
+    if arr.dtype.kind not in ("f", "i", "u"):
+        return pd.Series(S).shift(N).values
+    out = np.full(n, np.nan, dtype=np.float64)
+    if N > 0:
+        if N < n:
+            out[N:] = arr[:-N]
+    elif -N < n:
+        out[:N] = arr[-N:]
+    return out
 
 
 def ma(S, N):  # 求序列的N日简单移动平均值，返回序列
@@ -89,7 +190,27 @@ def ema(S, N):  # 指数移动平均,为了精度 S>4*N  EMA至少需要120周�
 
 
 def avedev(S, N):  # 平均绝对偏差  (序列与其平均值的绝对差的平均值)
-    return pd.Series(S).rolling(N).apply(lambda x: (np.abs(x - x.mean())).mean()).values
+    arr = np.asarray(S, dtype=np.float64)
+    n = len(arr)
+    if N < 0:
+        raise ValueError("window must be an integer 0 or greater")
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n >= N > 0:
+        windows = sliding_window_view(arr, N)
+        m = windows.shape[0]
+        chunk = max(1, 32768 // N)
+        buf = np.empty((min(chunk, m), N), dtype=np.float64)
+        for start in range(0, m, chunk):
+            end = min(start + chunk, m)
+            b = buf[: end - start]
+            np.subtract(
+                windows[start:end],
+                windows[start:end].mean(axis=1, keepdims=True),
+                out=b,
+            )
+            np.abs(b, out=b)
+            out[N - 1 + start : N - 1 + end] = b.mean(axis=1)
+    return out
 
 
 def std(S, N):  # 求序列的N日标准差，返回序列
@@ -119,15 +240,28 @@ def atr(CLOSE, HIGH, LOW, N=20):  # 真实波动N日平均值
 
 
 def dma(S, A):  # 求S的动态移动平均，A作平滑因子,必须 0<A<1  (此为核心函数，非指标）
-    if isinstance(A, (int, float)):
-        return pd.Series(S).ewm(alpha=A, adjust=False).mean().values
-    A = np.array(A)
-    A[np.isnan(A)] = 1.0
-    Y = np.zeros(len(S))
-    Y[0] = S[0]
-    for i in range(1, len(S)):
-        Y[i] = A[i] * S[i] + (1 - A[i]) * Y[i - 1]  # A支持序列 by jqz1226
-    return Y
+    s_arr = np.asarray(S, dtype=np.float64)
+    n = len(s_arr)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if isinstance(A, (int, float, np.number)):
+        return pd.Series(s_arr).ewm(alpha=float(A), adjust=False).mean().values
+    a_arr = np.array(A, dtype=np.float64, copy=True)
+    a_arr[np.isnan(a_arr)] = 1.0
+    if (
+        n > 1
+        and len(a_arr) >= n
+        and 0.0 < a_arr[0] <= 1.0
+        and np.all(a_arr[1:n] == a_arr[0])
+        and not np.isnan(s_arr).any()
+    ):
+        return pd.Series(s_arr).ewm(alpha=float(a_arr[0]), adjust=False).mean().values
+    y = np.empty(n, dtype=np.float64)
+    y[0] = s_arr[0]
+    for i in range(1, n):
+        ai = a_arr[i]
+        y[i] = ai * s_arr[i] + (1.0 - ai) * y[i - 1]  # A支持序列 by jqz1226
+    return y
 
 
 class MomentumFactors:
@@ -374,10 +508,28 @@ class extraFacters:
         # 2，将两列数据按前述OLS线性回归模型拟合出当日的斜率值（Beta）。
         # 3，取前M日的斜率时间序列，计算当日斜率的标准分z。
         # 4，将z与拟合方程的决定系数相乘，作为当日RSRS指标值。
-        X = sm.add_constant(df["low_price"])
-        model = sm.OLS(df["high_price"], X)
-        beta = model.fit().params
-        r2 = model.fit().rsquared
+        try:
+            import statsmodels.api as sm
+        except ImportError:
+            sm = None
+        if sm is not None:
+            X = sm.add_constant(df["low_price"])
+            fitted = sm.OLS(df["high_price"], X).fit()
+            beta = fitted.params
+            r2 = fitted.rsquared
+        else:
+            x = np.asarray(df["low_price"], dtype=np.float64)
+            y = np.asarray(df["high_price"], dtype=np.float64)
+            design = np.column_stack((np.ones(len(x), dtype=np.float64), x))
+            params, _, _, _ = np.linalg.lstsq(design, y, rcond=None)
+            residuals = y - design @ params
+            ss_res = float(np.sum(residuals * residuals))
+            ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+            beta = pd.Series(
+                params,
+                index=["const", df["low_price"].name],
+            )
+            r2 = 1.0 - ss_res / ss_tot if ss_tot > 0.0 else 0.0
         ans.append(beta)
         # 计算标准化的RSRS指标
         # 计算均值序列
@@ -406,11 +558,8 @@ class generalFactors:
         return np.round(MACD, 3)
 
     def kdj(df, KDJ_type, N=9, M1=3, M2=3):  # KDJ指标
-        RSV = (
-            (df["close_price"] - llv(df["low_price"], N))
-            / (hhv(df["high_price"], N) - llv(df["low_price"], N))
-            * 100
-        )
+        low_n = llv(df["low_price"], N)
+        RSV = (df["close_price"] - low_n) / (hhv(df["high_price"], N) - low_n) * 100
         K = ema(RSV, (M1 * 2 - 1))
         if KDJ_type == "KDJ_K":
             return K
@@ -425,11 +574,8 @@ class generalFactors:
         return np.round(sma(np.maximum(DIF, 0), N) / sma(np.abs(DIF), N) * 100, 3)
 
     def wr(df, N=10):  # W&R 威廉指标
-        WR = (
-            (hhv(df["high_price"], N) - df["close_price"])
-            / (hhv(df["high_price"], N) - llv(df["low_price"], N))
-            * 100
-        )
+        high_n = hhv(df["high_price"], N)
+        WR = (high_n - df["close_price"]) / (high_n - llv(df["low_price"], N)) * 100
         return np.round(WR, 3)
 
     def roll(CLOSE, BOLL_type, N=20, P=2):  # BOLL指标，布林带
@@ -587,11 +733,8 @@ class generalFactors:
         # return MTM,MTMMA
 
     def mass(df, MASS_type, N1=9, N2=25, M=6):  # 梅斯线
-        MASS = series_sum(
-            ma(df["high_price"] - df["low_price"], N1)
-            / ma(ma(df["high_price"] - df["low_price"], N1), N1),
-            N2,
-        )
+        ema_range = ma(df["high_price"] - df["low_price"], N1)
+        MASS = series_sum(ema_range / ma(ema_range, N1), N2)
         if MASS_type == "MASS":
             return MASS
         elif MASS_type == "MA_MASS":
@@ -659,18 +802,26 @@ class generalFactors:
         elif XSII_type == "XSII_TD2":
             return AA * (200 - N) / 100
         elif XSII_type == "XSII_TD3":
-            CC = np.abs(
-                (2 * df["close_price"] + df["high_price"] + df["low_price"]) / 4
-                - ma(df["close_price"], 20)
-            ) / ma(df["close_price"], 20)
-            BB = df["close_price"].reset_index()["close_price"]
+            ma20 = ma(df["close_price"], 20)
+            CC = (
+                np.abs(
+                    (2 * df["close_price"] + df["high_price"] + df["low_price"]) / 4
+                    - ma20
+                )
+                / ma20
+            )
+            BB = df["close_price"].to_numpy(dtype=np.float64, copy=False)
             DD = dma(BB, CC)
             return (1 + M / 100) * DD
         elif XSII_type == "XSII_TD4":
-            CC = np.abs(
-                (2 * df["close_price"] + df["high_price"] + df["low_price"]) / 4
-                - ma(df["close_price"], 20)
-            ) / ma(df["close_price"], 20)
-            BB = df["close_price"].reset_index()["close_price"]
+            ma20 = ma(df["close_price"], 20)
+            CC = (
+                np.abs(
+                    (2 * df["close_price"] + df["high_price"] + df["low_price"]) / 4
+                    - ma20
+                )
+                / ma20
+            )
+            BB = df["close_price"].to_numpy(dtype=np.float64, copy=False)
             DD = dma(BB, CC)
             return (1 - M / 100) * DD
