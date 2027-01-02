@@ -805,3 +805,196 @@ def test_cross_pr_ow_subclass_and_base_not_implemented_compat(monkeypatch):
             assert sub_model._transient_states[sym] == pytest.approx(
                 ref_model._transient_states[sym], rel=1e-12
             )
+
+
+def test_batch_apply_guard_and_nan_cost_rejection(monkeypatch):
+    # 1) Subclass overriding apply_trade (and optionally preview_trades_batch) without
+    #    overriding apply_trades_batch must NOT dispatch to inherited apply_trades_batch.
+    def _parent_apply_batch(
+        self,
+        trade_sizes,
+        prices,
+        volatilities,
+        volumes,
+        symbols=None,
+        symbol_indices=None,
+    ):
+        raise AssertionError(
+            "inherited SqrtImpactModel.apply_trades_batch must not be called"
+        )
+
+    def _parent_preview_batch(
+        self,
+        trade_sizes,
+        prices,
+        volatilities,
+        volumes,
+        symbols=None,
+        symbol_indices=None,
+    ):
+        ts = np.asarray(trade_sizes, dtype=np.float64)
+        return np.zeros(ts.shape[0], dtype=np.float64), np.zeros(
+            ts.shape[0], dtype=np.float64
+        )
+
+    monkeypatch.setattr(
+        SqrtImpactModel, "_supports_vectorized_batch", True, raising=False
+    )
+    monkeypatch.setattr(
+        SqrtImpactModel, "preview_trades_batch", _parent_preview_batch, raising=False
+    )
+    monkeypatch.setattr(
+        SqrtImpactModel, "apply_trades_batch", _parent_apply_batch, raising=False
+    )
+
+    class FeeSqrtModel(SqrtImpactModel):
+        def __init__(self, extra_rate=0.01):
+            super().__init__()
+            self.extra_rate = extra_rate
+            self.apply_calls = 0
+
+        def apply_trade(self, trade_size, price, volatility, volume, symbol):
+            self.apply_calls += 1
+            base = super().apply_trade(trade_size, price, volatility, volume, symbol)
+            extra = self.extra_rate * abs(float(trade_size)) * float(price)
+            return TradeImpact(cost=base.cost + extra, price_shift=base.price_shift)
+
+    class PreviewOverrideFeeSqrt(FeeSqrtModel):
+        def preview_trades_batch(
+            self,
+            trade_sizes,
+            prices,
+            volatilities,
+            volumes,
+            symbols=None,
+            symbol_indices=None,
+        ):
+            ts = np.asarray(trade_sizes, dtype=np.float64)
+            p = np.asarray(prices, dtype=np.float64)
+            sig = np.asarray(volatilities, dtype=np.float64)
+            v = np.asarray(volumes, dtype=np.float64)
+            abs_s = np.abs(ts)
+            peak = (self.Y * sig) * np.sqrt(abs_s / v)
+            costs = (self._k * abs_s * p) * peak + (self.extra_rate * abs_s) * p
+            return costs, np.sign(ts) * (self.perm_fraction * peak) * p
+
+    prices = np.full((4, 2), 100.0, dtype=np.float32)
+    cfg = _make_config(prices=prices, volatility=0.02, volume=1e5)
+
+    fee_model = FeeSqrtModel(extra_rate=0.01)
+    env_fee = MarginTraderImpactEnv(
+        cfg, initial_capital=1e5, max_stock_pct=0.2, impact_model=fee_model
+    )
+    assert not env_fee._has_vectorized_batch_preview(fee_model)
+    assert not env_fee._has_vectorized_batch_apply(fee_model)
+    env_fee.reset()
+    env_fee._batch_impact_eval(
+        np.array([0], dtype=np.intp),
+        np.array([10.0], dtype=np.float64),
+        np.array([100.0], dtype=np.float64),
+        np.array([0.02], dtype=np.float64),
+        np.array([1e5], dtype=np.float64),
+        commit=True,
+    )
+    assert fee_model.apply_calls == 1
+
+    # Also verify _margin_adjust_short calls FeeSqrtModel.apply_trade
+    env_fee.stocks[0] = (
+        -1100.0
+    )  # short_mv = 110_000 > max_borrow (80_000) -> triggers cover
+    env_fee.short_limit = 0.0
+    fee_model.apply_calls = 0
+    env_fee._margin_adjust_short(
+        np.array([100.0, 100.0]),
+        np.array([0.02, 0.02]),
+        np.array([1e5, 1e5]),
+    )
+    assert fee_model.apply_calls == 1
+    assert env_fee.stocks[0] > -1100.0
+
+    # PreviewOverrideFeeSqrt: preview uses subclass preview, commit falls back to apply_trade
+    prev_model = PreviewOverrideFeeSqrt(extra_rate=0.01)
+    env_prev = MarginTraderImpactEnv(
+        cfg, initial_capital=1e5, max_stock_pct=0.2, impact_model=prev_model
+    )
+    assert env_prev._has_vectorized_batch_preview(prev_model)
+    assert not env_prev._has_vectorized_batch_apply(prev_model)
+    env_prev.reset()
+    val, cost = env_prev._buy_long(
+        0,
+        10,
+        np.array([100.0, 100.0]),
+        np.array([0.02, 0.02]),
+        np.array([1e5, 1e5]),
+    )
+    assert val == pytest.approx(1000.0)
+    assert prev_model.apply_calls == 1
+    assert (
+        cost > 9.9
+    )  # includes 1% custom fee from FeeSqrtModel.apply_trade (preview was 0.0)
+    assert env_prev.long_cash >= 0.0
+
+    # 2) _buy_long and _sell_long reject NaN impact costs on BOTH scalar and preview branches
+    from meta.env_market_impact.envs.impact_models import ImpactModel
+
+    class NanCostModel(ImpactModel):
+        def apply_trade(self, trade_size, price, volatility, volume, symbol):
+            return TradeImpact(cost=float("nan"), price_shift=0.0)
+
+    class NanPreviewModel(SqrtImpactModel):
+        def preview_trades_batch(
+            self,
+            trade_sizes,
+            prices,
+            volatilities,
+            volumes,
+            symbols=None,
+            symbol_indices=None,
+        ):
+            ts = np.asarray(trade_sizes, dtype=np.float64)
+            return np.full(ts.shape[0], np.nan, dtype=np.float64), np.zeros(
+                ts.shape[0], dtype=np.float64
+            )
+
+    for bad_model, expect_preview in (
+        (NanCostModel(), False),
+        (NanPreviewModel(), True),
+    ):
+        env_nan = MarginTraderImpactEnv(
+            cfg,
+            initial_capital=1e5,
+            max_stock_pct=0.2,
+            impact_model=bad_model,
+            initial_stocks=np.array([20.0, 0.0], dtype=np.float64),
+        )
+        assert env_nan._can_preview_batch is expect_preview
+        env_nan.reset()
+        cash_before = env_nan.long_cash
+        eq_before = env_nan.long_equity
+        stocks_before = env_nan.stocks.copy()
+
+        v_b, c_b = env_nan._buy_long(
+            1,
+            10,
+            np.array([100.0, 100.0]),
+            np.array([0.02, 0.02]),
+            np.array([1e5, 1e5]),
+        )
+        assert (v_b, c_b) == (0.0, 0.0)
+        assert np.isfinite(env_nan.long_cash) and env_nan.long_cash == cash_before
+        assert np.isfinite(env_nan.long_equity) and env_nan.long_equity == eq_before
+        np.testing.assert_array_equal(env_nan.stocks, stocks_before)
+        assert "STK1" not in bad_model._perm_state
+
+        v_s, c_s = env_nan._sell_long(
+            0,
+            10,
+            np.array([100.0, 100.0]),
+            np.array([0.02, 0.02]),
+            np.array([1e5, 1e5]),
+        )
+        assert (v_s, c_s) == (0.0, 0.0)
+        assert np.isfinite(env_nan.long_cash) and env_nan.long_cash == cash_before
+        assert np.isfinite(env_nan.long_equity) and env_nan.long_equity == eq_before
+        np.testing.assert_array_equal(env_nan.stocks, stocks_before)
+        assert "STK0" not in bad_model._perm_state

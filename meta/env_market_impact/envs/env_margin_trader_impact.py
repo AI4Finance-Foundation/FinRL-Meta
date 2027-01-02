@@ -205,6 +205,27 @@ class MarginTraderImpactEnv(gym.Env):
                 break
         return True
 
+    def _has_vectorized_batch_apply(self, model: ImpactModel) -> bool:
+        mtype = type(model)
+        base_apply = getattr(ImpactModel, "apply_trades_batch", None)
+        cls_apply = getattr(mtype, "apply_trades_batch", None)
+        if cls_apply is None or cls_apply is base_apply:
+            return False
+        for builtin_cls in (
+            SqrtImpactModel,
+            ACImpactModel,
+            OWImpactModel,
+            BaselineImpactModel,
+        ):
+            if isinstance(model, builtin_cls) and mtype is not builtin_cls:
+                if (
+                    mtype.apply_trade is not builtin_cls.apply_trade
+                    and cls_apply is getattr(builtin_cls, "apply_trades_batch", None)
+                ):
+                    return False
+                break
+        return True
+
     def _refresh_impact_flags(self) -> None:
         mtype = type(self.impact_model)
         self._is_exact_builtin_impact = mtype in (
@@ -458,7 +479,7 @@ class MarginTraderImpactEnv(gym.Env):
             return empty, empty.copy()
 
         model = self.impact_model
-        if commit and hasattr(model, "apply_trades_batch"):
+        if commit and self._has_vectorized_batch_apply(model):
             self._bind_impact_model()
             return model.apply_trades_batch(
                 signed_shares,
@@ -1447,7 +1468,7 @@ class MarginTraderImpactEnv(gym.Env):
             )
             impact_cost = float(est_cost_arr[0])
             notional = shares * p_i
-            if notional + impact_cost > self.long_cash:
+            if not (notional + impact_cost <= self.long_cash):
                 return 0.0, 0.0
             self._batch_impact_eval(idx_arr, sh_arr, p_arr, v_arr, vol_arr, commit=True)
         else:
@@ -1465,7 +1486,7 @@ class MarginTraderImpactEnv(gym.Env):
             )
             impact_cost = float(impact.cost)
             notional = shares * p_i
-            if notional + impact_cost > self.long_cash:
+            if not (notional + impact_cost <= self.long_cash):
                 self._rollback_single_impact(
                     symbol, was_in_perm, prev_perm, has_transient, prev_transient
                 )
@@ -1502,7 +1523,7 @@ class MarginTraderImpactEnv(gym.Env):
                 idx_arr, sh_arr, p_arr, v_arr, vol_arr, commit=False
             )
             impact_cost = float(est_cost_arr[0])
-            if notional - impact_cost <= 0.0:
+            if not (notional - impact_cost > 0.0):
                 return 0.0, 0.0
             self._batch_impact_eval(idx_arr, sh_arr, p_arr, v_arr, vol_arr, commit=True)
         else:
@@ -1519,7 +1540,7 @@ class MarginTraderImpactEnv(gym.Env):
                 -shares, p_i, float(volatility[i]), float(volume[i]), symbol
             )
             impact_cost = float(impact.cost)
-            if notional - impact_cost <= 0.0:
+            if not (notional - impact_cost > 0.0):
                 self._rollback_single_impact(
                     symbol, was_in_perm, prev_perm, has_transient, prev_transient
                 )
