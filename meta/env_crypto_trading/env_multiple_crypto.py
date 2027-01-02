@@ -24,23 +24,24 @@ class CryptoEnv:  # custom env
         self.tech_array = config["tech_array"]
         self._generate_action_normalizer()
         self.crypto_num = self.price_array.shape[1]
-        self.max_step = self.price_array.shape[0] - lookback - 1
+        self.max_step = self.price_array.shape[0] - 1
 
         # reset
         self.time = lookback - 1
         self.cash = self.initial_cash
         self.current_price = self.price_array[self.time]
         self.current_tech = self.tech_array[self.time]
-        self.stocks = np.zeros(self.crypto_num, dtype=np.float32)
+        self.stocks = np.zeros(self.crypto_num, dtype=np.float64)
 
         self.total_asset = self.cash + (self.stocks * self.price_array[self.time]).sum()
         self.episode_return = 0.0
         self.gamma_return = 0.0
+        self.cumu_return = 1.0
 
         """env information"""
         self.env_name = "MulticryptoEnv"
         self.state_dim = (
-            1 + (self.price_array.shape[1] + self.tech_array.shape[1]) * lookback
+            1 + self.price_array.shape[1] + self.tech_array.shape[1] * lookback
         )
         self.action_dim = self.price_array.shape[1]
         self.if_discrete = False
@@ -51,8 +52,11 @@ class CryptoEnv:  # custom env
         self.current_price = self.price_array[self.time]
         self.current_tech = self.tech_array[self.time]
         self.cash = self.initial_cash  # reset()
-        self.stocks = np.zeros(self.crypto_num, dtype=np.float32)
+        self.stocks = np.zeros(self.crypto_num, dtype=np.float64)
         self.total_asset = self.cash + (self.stocks * self.price_array[self.time]).sum()
+        self.episode_return = 0.0
+        self.gamma_return = 0.0
+        self.cumu_return = 1.0
 
         return self.get_state()
 
@@ -60,26 +64,37 @@ class CryptoEnv:  # custom env
         self.time += 1
 
         price = self.price_array[self.time]
-        for i in range(self.action_dim):
-            norm_vector_i = self.action_norm_vector[i]
-            actions[i] = actions[i] * norm_vector_i
+        scaled_actions = np.asarray(actions, dtype=np.float64) * self.action_norm_vector
 
-        for index in np.where(actions < 0)[0]:  # sell_index:
+        for index in np.where(scaled_actions < 0)[0]:  # sell_index:
             if price[index] > 0:  # Sell only if current asset is > 0
-                sell_num_shares = min(self.stocks[index], -actions[index])
+                sell_num_shares = min(self.stocks[index], -scaled_actions[index])
                 self.stocks[index] -= sell_num_shares
                 self.cash += price[index] * sell_num_shares * (1 - self.sell_cost_pct)
 
-        for index in np.where(actions > 0)[0]:  # buy_index:
+        for index in np.where(scaled_actions > 0)[0]:  # buy_index:
             if (
-                price[index] > 0
+                price[index] > 0 and self.cash > 0
             ):  # Buy only if the price is > 0 (no missing data in this particular date)
-                buy_num_shares = min(self.cash // price[index], actions[index])
-                self.stocks[index] += buy_num_shares
-                self.cash -= price[index] * buy_num_shares * (1 + self.buy_cost_pct)
+                unit_cost = price[index] * (1 + self.buy_cost_pct)
+                max_affordable = self.cash / unit_cost
+                buy_num_shares = min(max_affordable, scaled_actions[index])
+                if (
+                    buy_num_shares > 0
+                    and price[index] * buy_num_shares * (1 + self.buy_cost_pct)
+                    > self.cash
+                ):
+                    buy_num_shares = max(0.0, max_affordable * (1.0 - 1e-12))
+                if buy_num_shares > 0:
+                    self.stocks[index] += buy_num_shares
+                    self.cash = max(
+                        0.0,
+                        self.cash
+                        - price[index] * buy_num_shares * (1 + self.buy_cost_pct),
+                    )
 
         """update time"""
-        done = self.time == self.max_step
+        done = self.time >= self.max_step
         state = self.get_state()
         next_total_asset = self.cash + (self.stocks * self.price_array[self.time]).sum()
         reward = (next_total_asset - self.total_asset) * 2**-16
@@ -107,8 +122,11 @@ class CryptoEnv:  # custom env
         action_norm_vector = []
         price_0 = self.price_array[0]  # Use row 0 prices to normalize
         for price in price_0:
-            x = math.floor(math.log(price, 10))  # the order of magnitude
-            action_norm_vector.append(1 / ((10) ** x))
+            if price > 0:
+                x = math.floor(math.log(price, 10))  # the order of magnitude
+                action_norm_vector.append(1 / ((10) ** x))
+            else:
+                action_norm_vector.append(1.0)
 
         action_norm_vector = (
             np.asarray(action_norm_vector) * 10000
