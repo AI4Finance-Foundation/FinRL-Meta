@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from typing import List
+from typing import Optional
+from typing import Tuple
 
 import gymnasium as gym
 import matplotlib
@@ -9,19 +11,17 @@ import numpy as np
 import pandas as pd
 from gymnasium import spaces
 from gymnasium.utils import seeding
-from stable_baselines3.common.vec_env import DummyVecEnv
 
 matplotlib.use("Agg")
 
-# from stable_baselines3.common.logger import Logger, KVWriter, CSVOutputFormat
 
 class StockTradingEnvMinTrades(gym.Env):
     """
-    A stock trading env for OpenAI gym
-    The environment is implements the simple StockTradingEnv as in env_stocktrading.py.
-    However this env implements a custom reward function based on Sharpe Ratio, Profit factor,
-    and a constraint that atleast 75% of the available trading timestamps must involve a trade.
-    The exact implementation can be found in the _get_reward() function.
+    A stock trading env for OpenAI gym / Gymnasium.
+
+    Implements StockTradingEnv with a custom reward function based on Sharpe Ratio,
+    Profit Factor, and a minimum trading activity constraint requiring at least
+    ``min_trade_factor`` (default 75%) of trading steps to execute a trade.
     """
 
     metadata = {"render.modes": ["human"]}
@@ -31,44 +31,42 @@ class StockTradingEnvMinTrades(gym.Env):
         df: pd.DataFrame,
         stock_dim: int,
         hmax: int,
-        initial_amount: int,
-        num_stock_shares: list[int],
-        buy_cost_pct: list[float],
-        sell_cost_pct: list[float],
+        initial_amount: float,
+        num_stock_shares: List[float],
+        buy_cost_pct: List[float],
+        sell_cost_pct: List[float],
         reward_scaling: float,
         state_space: int,
         action_space: int,
-        tech_indicator_list: list[str],
-
-        min_trade_factor = 0.75 # (%) of tradeable timestamps which must involve a trade, else be penalized
-        turbulence_threshold=None,
-        risk_indicator_col="turbulence",
+        tech_indicator_list: List[str],
+        min_trade_factor: float = 0.75,
+        turbulence_threshold: Optional[float] = None,
+        risk_indicator_col: str = "turbulence",
         make_plots: bool = False,
-        print_verbosity=10,
-        day=0,
-        initial=True,
-        previous_state=[],
-        model_name="",
-        mode="",
-        iteration="",
+        print_verbosity: int = 10,
+        day: int = 0,
+        initial: bool = True,
+        previous_state: Optional[List[float]] = None,
+        model_name: str = "",
+        mode: str = "",
+        iteration: str = "",
     ):
         self.day = day
         self.df = df
         self.stock_dim = stock_dim
         self.hmax = hmax
-        self.num_stock_shares = num_stock_shares
-        self.initial_amount = initial_amount  # get the initial cash
-        self.buy_cost_pct = buy_cost_pct
-        self.sell_cost_pct = sell_cost_pct
+        self.num_stock_shares = list(num_stock_shares)
+        self.initial_amount = float(initial_amount)
+        self.buy_cost_pct = np.asarray(buy_cost_pct, dtype=np.float64)
+        self.sell_cost_pct = np.asarray(sell_cost_pct, dtype=np.float64)
         self.reward_scaling = reward_scaling
         self.state_space = state_space
-        self.action_space = action_space
-        self.tech_indicator_list = tech_indicator_list
-        self.action_space = spaces.Box(low=-1, high=1, shape=(self.action_space,))
+        self.action_space_dim = action_space
+        self.tech_indicator_list = list(tech_indicator_list)
+        self.action_space = spaces.Box(low=-1, high=1, shape=(action_space,))
         self.observation_space = spaces.Box(
-            low=-np.inf, high=np.inf, shape=(self.state_space,)
+            low=-np.inf, high=np.inf, shape=(state_space,)
         )
-        self.data = self.df.loc[self.day, :]
         self.terminal = False
         self.make_plots = make_plots
         self.print_verbosity = print_verbosity
@@ -76,142 +74,351 @@ class StockTradingEnvMinTrades(gym.Env):
         self.turbulence_threshold = turbulence_threshold
         self.risk_indicator_col = risk_indicator_col
         self.initial = initial
-        self.previous_state = previous_state
+        self.previous_state = [] if previous_state is None else list(previous_state)
         self.model_name = model_name
         self.mode = mode
         self.iteration = iteration
-        # initalize state
+
+        self._preindex_panel()
+
+        self._min_state_dim = (
+            1 + 2 * self.stock_dim + len(self.tech_indicator_list) * self.stock_dim
+        )
+        self._state_dim_alloc = max(self.state_space, self._min_state_dim)
         self.state = self._initiate_state()
 
-        # initialize reward
-        self.reward = 0
-        self.turbulence = 0
-        self.cost = 0
+        # Initialize episode metrics & incremental reward accumulators
+        self.reward = 0.0
+        self.turbulence = 0.0
+        self.cost = 0.0
         self.trades = 0
         self.unique_trades = 0
         self.episode = 0
         self.step_count = 0
-        # memorize all the total balance change
-        self.asset_memory = [
-            self.initial_amount
-            + np.sum(
-                np.array(self.num_stock_shares)
-                * np.array(self.state[1 : 1 + self.stock_dim])
-            )
-        ]  # the initial total asset is calculated by cash + sum (num_share_stock_i * price_stock_i)
-        self.rewards_memory = []
-        self.actions_memory = []
-        self.state_memory = (
-            []
-        )  # we need sometimes to preserve the state in the middle of trading process
-        self.date_memory = [self._get_date()]
-        #         self.logger = Logger('results',[CSVOutputFormat])
-        # self.reset()
-        self.trade_history = []  # list of {'profit': float}
-        self.trade_days = set()  # set of unique datetime.date for trade activity
+
+        self._reset_incremental_stats()
+        self.state_memory: List[np.ndarray] = []
+        self.rewards_memory: List[float] = []
+        self.actions_memory: List[np.ndarray] = []
+        self.trade_history: List[dict] = []
+        self.trade_days: set = set()
+
+        initial_total_asset = self._compute_initial_total_asset()
+        self.asset_memory: List[float] = [initial_total_asset]
+        self.date_memory: List = [self._get_date()]
         self._seed()
 
-    def _sell_stock(self, index, action):
-        def _do_sell_normal():
-            if self.state[index + 2 * self.stock_dim + 1] != True:
-                if self.state[index + self.stock_dim + 1] > 0:
-                    sell_num_shares = min(abs(action), self.state[index + self.stock_dim + 1])
-                    sell_amount = (
-                        self.state[index + 1]
-                        * sell_num_shares
-                        * (1 - self.sell_cost_pct[index])
-                    )
-                    # Track trade profit (realized) in trade_history
-                    trade_profit = (self.state[index + 1] - self.state[index + 1]) * sell_num_shares  # simplification; you may want to store the buy price on purchase for real PnL
-                    if sell_num_shares > 0:
-                        self.trade_history.append({'profit': trade_profit})
-                        self.trade_days.add(self._get_date())
-                    self.state[0] += sell_amount
-                    self.state[index + self.stock_dim + 1] -= sell_num_shares
-                    self.cost += (
-                        self.state[index + 1]
-                        * sell_num_shares
-                        * self.sell_cost_pct[index]
-                    )
-                    self.trades += 1
-                else:
-                    sell_num_shares = 0
-            else:
-                sell_num_shares = 0
-            return sell_num_shares
+    def _preindex_panel(self) -> None:
+        """Pre-index DataFrame rows into contiguous NumPy arrays once in __init__.
 
-        if self.turbulence_threshold is not None:
-            if self.turbulence >= self.turbulence_threshold:
-                if self.state[index + 1] > 0:
-                    if self.state[index + self.stock_dim + 1] > 0:
-                        sell_num_shares = self.state[index + self.stock_dim + 1]
-                        sell_amount = (
-                            self.state[index + 1]
-                            * sell_num_shares
-                            * (1 - self.sell_cost_pct[index])
-                        )
-                        trade_profit = (self.state[index + 1] - self.state[index + 1]) * sell_num_shares
-                        if sell_num_shares > 0:
-                            self.trade_history.append({'profit': trade_profit})
-                            self.trade_days.add(self._get_date())
-                        self.state[0] += sell_amount
-                        self.state[index + self.stock_dim + 1] = 0
-                        self.cost += (
-                            self.state[index + 1]
-                            * sell_num_shares
-                            * self.sell_cost_pct[index]
-                        )
-                        self.trades += 1
-                    else:
-                        sell_num_shares = 0
-                else:
-                    sell_num_shares = 0
-            else:
-                sell_num_shares = _do_sell_normal()
+        Eliminates per-step ``df.loc[day, :]``, ``df.tic.unique()``, and
+        ``sum([tech.tolist() ...], [])`` overhead while preserving exact
+        day ordering, ticker alignment, and single- vs multi-ticker semantics.
+        """
+        index_codes, unique_days = pd.factorize(
+            self.df.index, sort=False, use_na_sentinel=True
+        )
+        valid_mask = index_codes >= 0
+        all_valid_index = bool(valid_mask.all())
+        num_days = len(unique_days)
+        self._unique_days = unique_days
+        self._num_days = num_days
+
+        num_tics = (
+            int(self.df["tic"].nunique())
+            if "tic" in self.df.columns
+            else self.stock_dim
+        )
+        self._num_unique_tics = num_tics
+        self._is_multi_tic = num_tics > 1
+
+        close_arr = self.df["close"].to_numpy(
+            dtype=np.float64, na_value=np.nan, copy=False
+        )
+        num_techs = len(self.tech_indicator_list)
+        if num_techs > 0:
+            tech_raw = self.df[self.tech_indicator_list].to_numpy(
+                dtype=np.float64, na_value=np.nan, copy=False
+            )
         else:
-            sell_num_shares = _do_sell_normal()
+            tech_raw = np.empty((len(self.df), 0), dtype=np.float64)
+
+        has_risk = self.risk_indicator_col in self.df.columns
+        risk_raw = (
+            self.df[self.risk_indicator_col].to_numpy(
+                dtype=np.float64, na_value=np.nan, copy=False
+            )
+            if has_risk
+            else None
+        )
+
+        if all_valid_index and num_days > 0:
+            counts = np.bincount(index_codes, minlength=num_days)
+        else:
+            counts = np.zeros(num_days, dtype=np.int64)
+
+        if all_valid_index and num_tics > 1 and bool(np.all(counts == self.stock_dim)):
+            # Contiguous panel fast path (standard FinRL day-grouped DataFrame)
+            self._close_panel = np.ascontiguousarray(
+                close_arr.reshape(num_days, self.stock_dim)
+            )
+            if num_techs > 0:
+                self._tech_panel = np.ascontiguousarray(
+                    tech_raw.reshape(num_days, self.stock_dim, num_techs).transpose(
+                        0, 2, 1
+                    )
+                )
+            else:
+                self._tech_panel = np.empty(
+                    (num_days, 0, self.stock_dim), dtype=np.float64
+                )
+
+            first_rows = np.arange(num_days, dtype=np.intp) * self.stock_dim
+            self._dates = self.df["date"].to_numpy()[first_rows].tolist()
+            self._tics = self.df["tic"].to_numpy()[: self.stock_dim].copy()
+            self._turbulence_panel = (
+                risk_raw[first_rows].copy() if risk_raw is not None else None
+            )
+        elif (
+            all_valid_index
+            and num_tics <= 1
+            and num_days == len(self.df)
+            and self.stock_dim == 1
+        ):
+            # Single-ticker DataFrame fast path (one row per day)
+            self._close_panel = np.ascontiguousarray(close_arr.reshape(num_days, 1))
+            if num_techs > 0:
+                self._tech_panel = np.ascontiguousarray(
+                    tech_raw.reshape(num_days, 1, num_techs).transpose(0, 2, 1)
+                )
+            else:
+                self._tech_panel = np.empty((num_days, 0, 1), dtype=np.float64)
+            self._dates = self.df["date"].to_numpy().tolist()
+            self._tics = self.df["tic"].to_numpy().copy()
+            self._turbulence_panel = risk_raw.copy() if risk_raw is not None else None
+        else:
+            # General fallback for arbitrary/unaligned day groupings (filters out index_code == -1)
+            self._close_panel = np.full(
+                (num_days, self.stock_dim), np.nan, dtype=np.float64
+            )
+            self._tech_panel = np.zeros(
+                (num_days, num_techs, self.stock_dim), dtype=np.float64
+            )
+            self._turbulence_panel = (
+                np.zeros(num_days, dtype=np.float64) if risk_raw is not None else None
+            )
+            date_vals = self.df["date"].to_numpy()
+            tic_vals = self.df["tic"].to_numpy() if "tic" in self.df.columns else None
+            self._dates = [None] * num_days
+            self._tics = np.array([f"STK{i}" for i in range(self.stock_dim)])
+
+            if all_valid_index:
+                valid_pos = np.arange(len(self.df), dtype=np.intp)
+                valid_codes = index_codes
+            else:
+                valid_pos = np.flatnonzero(valid_mask)
+                valid_codes = index_codes[valid_pos]
+
+            if valid_pos.size > 0:
+                order = np.argsort(valid_codes, kind="stable")
+                sorted_codes = valid_codes[order]
+                starts = np.searchsorted(sorted_codes, np.arange(num_days))
+                ends = np.searchsorted(sorted_codes, np.arange(num_days), side="right")
+                for d in range(num_days):
+                    rows = valid_pos[order[starts[d] : ends[d]]]
+                    if rows.size == 0:
+                        continue
+                    n_rows = min(rows.size, self.stock_dim)
+                    self._close_panel[d, :n_rows] = close_arr[rows[:n_rows]]
+                    if num_techs > 0:
+                        self._tech_panel[d, :, :n_rows] = tech_raw[rows[:n_rows]].T
+                    if risk_raw is not None:
+                        self._turbulence_panel[d] = risk_raw[rows[0]]
+                    self._dates[d] = date_vals[rows[0]]
+                    if d == 0 and tic_vals is not None:
+                        self._tics = tic_vals[rows].copy()
+
+        # Backward-compatibility attribute without keeping a full slice per step
+        self._day_idx = self._resolve_day_index(self.day)
+
+    def _resolve_day_index(self, day: int) -> int:
+        if self._num_days == 0:
+            return 0
+        if 0 <= day < self._num_days:
+            return day
+        # Fallback if an integer day key indexes into _unique_days by label
+        pos = np.where(self._unique_days == day)[0]
+        if pos.size > 0:
+            return int(pos[0])
+        return min(max(day, 0), self._num_days - 1)
+
+    @property
+    def data(self):
+        """Lazy slice of ``self.df`` at the current day for backward compatibility."""
+        if self._num_days == 0:
+            return self.df.iloc[0:0]
+        return self.df.loc[self._unique_days[self._day_idx], :]
+
+    def _reset_incremental_stats(self) -> None:
+        self._ret_offset = 1
+        self._ret_n = 0
+        self._ret_mean = 0.0
+        self._ret_m2 = 0.0
+
+        self._th_offset = 0
+        self._total_profit = 0.0
+        self._total_loss = 0.0
+        self._has_profit = False
+        self._has_loss = False
+
+    def _sync_incremental_stats(self) -> None:
+        """Incrementally update Welford return stats and trade profit/loss totals in O(1) amortized."""
+        assets = self.asset_memory
+        n_assets = len(assets)
+        if n_assets < self._ret_offset:
+            # External reset/replacement of asset_memory
+            self._ret_offset = 1
+            self._ret_n = 0
+            self._ret_mean = 0.0
+            self._ret_m2 = 0.0
+
+        if self._ret_offset < n_assets:
+            ret_n = self._ret_n
+            ret_mean = self._ret_mean
+            ret_m2 = self._ret_m2
+            prev_v = float(assets[self._ret_offset - 1])
+            for idx in range(self._ret_offset, n_assets):
+                curr_v = float(assets[idx])
+                if prev_v > 0.0 and np.isfinite(curr_v) and np.isfinite(prev_v):
+                    r = (curr_v - prev_v) / prev_v
+                    ret_n += 1
+                    delta = r - ret_mean
+                    ret_mean += delta / ret_n
+                    ret_m2 += delta * (r - ret_mean)
+                prev_v = curr_v
+            self._ret_offset = n_assets
+            self._ret_n = ret_n
+            self._ret_mean = ret_mean
+            self._ret_m2 = ret_m2
+
+        th = self.trade_history
+        n_th = len(th)
+        if n_th < self._th_offset:
+            self._th_offset = 0
+            self._total_profit = 0.0
+            self._total_loss = 0.0
+            self._has_profit = False
+            self._has_loss = False
+
+        if self._th_offset < n_th:
+            tot_p = self._total_profit
+            tot_l = self._total_loss
+            has_p = self._has_profit
+            has_l = self._has_loss
+            for idx in range(self._th_offset, n_th):
+                p = th[idx]["profit"]
+                if p > 0:
+                    tot_p += p
+                    has_p = True
+                elif p < 0:
+                    tot_l += p
+                    has_l = True
+            self._th_offset = n_th
+            self._total_profit = tot_p
+            self._total_loss = tot_l
+            self._has_profit = has_p
+            self._has_loss = has_l
+
+    def _compute_initial_total_asset(self) -> float:
+        if self.initial:
+            prices = self.state[1 : 1 + self.stock_dim]
+            shares = self.state[1 + self.stock_dim : 1 + 2 * self.stock_dim]
+            return float(self.state[0] + np.dot(prices, shares))
+        prices = self.state[1 : 1 + self.stock_dim]
+        prev_shares = np.asarray(
+            self.previous_state[1 + self.stock_dim : 1 + 2 * self.stock_dim],
+            dtype=np.float64,
+        )
+        return float(self.previous_state[0] + np.dot(prices, prev_shares))
+
+    def _sell_stock(self, index: int, action: float) -> float:
+        price = float(self.state[index + 1])
+        held = float(self.state[index + self.stock_dim + 1])
+        if price <= 0.0 or not np.isfinite(price) or held <= 0.0:
+            return 0.0
+
+        if (
+            self.turbulence_threshold is not None
+            and self.turbulence >= self.turbulence_threshold
+        ):
+            sell_num_shares = held
+        else:
+            if action >= 0:
+                return 0.0
+            sell_num_shares = min(abs(action), held)
+
+        if sell_num_shares <= 0.0:
+            return 0.0
+
+        sell_amount = price * sell_num_shares * (1.0 - float(self.sell_cost_pct[index]))
+        trade_profit = (price - price) * sell_num_shares
+        if sell_num_shares > 0:
+            self.trade_history.append({"profit": trade_profit})
+            self.trade_days.add(self._get_date())
+        self.state[0] += sell_amount
+        self.state[index + self.stock_dim + 1] -= sell_num_shares
+        self.cost += price * sell_num_shares * float(self.sell_cost_pct[index])
+        self.trades += 1
         return sell_num_shares
 
-    def _buy_stock(self, index, action):
-        def _do_buy():
-            if self.state[index + 2 * self.stock_dim + 1] != True:
-                available_amount = self.state[0] // (
-                    self.state[index + 1] * (1 + self.buy_cost_pct[index])
-                )
-                buy_num_shares = min(available_amount, action)
-                buy_amount = (
-                    self.state[index + 1]
-                    * buy_num_shares
-                    * (1 + self.buy_cost_pct[index])
-                )
-                self.state[0] -= buy_amount
-                self.state[index + self.stock_dim + 1] += buy_num_shares
-                self.cost += (
-                    self.state[index + 1] * buy_num_shares * self.buy_cost_pct[index]
-                )
-                self.trades += 1
-                # Track trade entry (for activity ratio)
-                if buy_num_shares > 0:
-                    self.trade_days.add(self._get_date())
-            else:
-                buy_num_shares = 0
-            return buy_num_shares
+    def _buy_stock(self, index: int, action: float) -> float:
+        if action <= 0:
+            return 0.0
+        if (
+            self.turbulence_threshold is not None
+            and self.turbulence >= self.turbulence_threshold
+        ):
+            return 0.0
 
-        if self.turbulence_threshold is None:
-            buy_num_shares = _do_buy()
-        else:
-            if self.turbulence < self.turbulence_threshold:
-                buy_num_shares = _do_buy()
-            else:
-                buy_num_shares = 0
-        return buy_num_shares
+        price = float(self.state[index + 1])
+        cash = float(self.state[0])
+        if price <= 0.0 or not np.isfinite(price) or cash <= 0.0:
+            return 0.0
+
+        unit_cost = price * (1.0 + float(self.buy_cost_pct[index]))
+        if unit_cost <= 0.0:
+            return 0.0
+
+        available_amount = int(cash // unit_cost)
+        buy_num_shares = min(available_amount, int(action))
+        while buy_num_shares > 0 and buy_num_shares * unit_cost > cash:
+            buy_num_shares -= 1
+
+        if buy_num_shares <= 0:
+            return 0.0
+
+        buy_amount = price * buy_num_shares * (1.0 + float(self.buy_cost_pct[index]))
+        self.state[0] = max(0.0, cash - buy_amount)
+        self.state[index + self.stock_dim + 1] += buy_num_shares
+        self.cost += price * buy_num_shares * float(self.buy_cost_pct[index])
+        self.trades += 1
+        self.trade_days.add(self._get_date())
+        return float(buy_num_shares)
 
     def _make_plot(self):
         plt.plot(self.asset_memory, "r")
         plt.savefig(f"results/account_value_trade_{self.episode}.png")
         plt.close()
 
-    def _get_reward(self):
+    def _current_sharpe(self) -> float:
+        self._sync_incremental_stats()
+        if self._ret_n > 1 and self._ret_m2 > 0.0:
+            std = np.sqrt(self._ret_m2 / self._ret_n)
+            if std > 0.0:
+                return float(np.sqrt(252.0) * self._ret_mean / std)
+        return 0.0
+
+    def _get_reward(self) -> float:
         """
         Custom reward combining Sharpe Ratio, Profit Factor,
         and a bonus/penalty based on trade activity.
@@ -219,164 +426,228 @@ class StockTradingEnvMinTrades(gym.Env):
         Mathematical Representation
         Reward = Sharpe-Ratio + Profit-Factor + Min-Trades-Penalty
 
-        Sharpe Ratio = (sqroot(N) x r_mean / sigma_r) where,
-        N = annualization factor (e.g., 252 for daily returns)
-        r_mean = Mean of periodic returns
-        sigma_r = Standard deviation of periodic returns
-
-        Profit Factor = sum(profits)/sum(losses)
-
-        Min-Trades-Penalty = {
-                              0 if num_trades/total_timestamps >= 0.75
-                             -1 if num_trades/total_timestamps < 0.75
-                             }
-
+        Sharpe Ratio = (sqroot(252) * r_mean / sigma_r)
+        Profit Factor = sum(profits) / abs(sum(losses))
+        Min-Trades-Penalty = 0 if unique_trades / step_count >= min_trade_factor else -1
         """
-        returns = np.diff(self.asset_memory) / self.asset_memory[:-1]
-        sharpe = np.sqrt(252) * np.mean(returns) / np.std(returns) if len(returns) > 1 and np.std(returns) != 0 else 0
+        self._sync_incremental_stats()
 
-        profits = [t['profit'] for t in self.trade_history if t['profit'] > 0]
-        losses = [t['profit'] for t in self.trade_history if t['profit'] < 0]
-        profit_factor = sum(profits) / abs(sum(losses)) if losses else float('inf') if profits else 0
+        if self._ret_n > 1 and self._ret_m2 > 0.0:
+            std = np.sqrt(self._ret_m2 / self._ret_n)
+            sharpe = float(np.sqrt(252.0) * self._ret_mean / std) if std > 0.0 else 0.0
+        else:
+            sharpe = 0.0
 
-        trade_days_count = self.unique_trades
-        total_days_count = self.step_count
-        trade_ratio = trade_days_count / total_days_count if total_days_count > 0 else 0
+        if self._has_loss:
+            profit_factor = (
+                self._total_profit / abs(self._total_loss)
+                if self._total_loss != 0.0
+                else 0.0
+            )
+        elif self._has_profit:
+            profit_factor = float("inf")
+        else:
+            profit_factor = 0.0
 
-        activity_penalty = 0 if trade_ratio >= self.min_trade_factor else -1
+        trade_ratio = (
+            self.unique_trades / self.step_count if self.step_count > 0 else 0.0
+        )
+        activity_penalty = 0.0 if trade_ratio >= self.min_trade_factor else -1.0
 
-        total_reward = sharpe + profit_factor + activity_penalty
+        return sharpe + profit_factor + activity_penalty
 
-        """
-        if self.step_count % 100 == 0:
-            print(f"Timestamp No : {self.step_count}, Unique Trade days : {self.unique_trades}")
-            print(f"[Reward Breakdown] Sharpe: {sharpe:.2f}, PF: {profit_factor:.2f}, Trade Ratio: {trade_ratio:.2f}, Penalty: {activity_penalty}, Reward: {total_reward:.2f}")
-        """
-
-        return total_reward
-
-    def step(self, actions):
-        self.terminal = self.day >= len(self.df.index.unique()) - 1
+    def step(self, actions) -> Tuple[np.ndarray, float, bool, bool, dict]:
+        self.terminal = self._day_idx >= self._num_days - 1
         self.step_count += 1
 
         if self.terminal:
             if self.make_plots:
                 self._make_plot()
-            end_total_asset = self.state[0] + sum(
-                np.array(self.state[1 : (self.stock_dim + 1)]) * np.array(self.state[(self.stock_dim + 1) : (self.stock_dim * 2 + 1)])
-            )
-            # Calculate custom reward at episode end
+            prices = self.state[1 : 1 + self.stock_dim]
+            shares = self.state[1 + self.stock_dim : 1 + 2 * self.stock_dim]
+            end_total_asset = float(self.state[0] + np.dot(prices, shares))
+
             self.reward = self._get_reward()
 
-            df_total_value = pd.DataFrame(self.asset_memory)
-            df_total_value.columns = ["account_value"]
-            df_total_value["date"] = self.date_memory
-            df_total_value["daily_return"] = df_total_value["account_value"].pct_change(
-                1
-            )
-            if df_total_value["daily_return"].std() != 0:
-                sharpe = (
-                    (252**0.5)
-                    * df_total_value["daily_return"].mean()
-                    / df_total_value["daily_return"].std()
-                )
+            if self.print_verbosity > 0:
+                sharpe = self._current_sharpe()
+                print("\n=================================")
+                print(f"day: {self.day}, episode: {self.episode}")
+                print(f"begin_total_asset: {self.asset_memory[0]:0.2f}")
+                print(f"end_total_asset: {end_total_asset:0.2f}")
+                print(f"total_reward: {self.reward:0.2f}")
+                print(f"total_cost: {self.cost:0.2f}")
+                print(f"total_trades: {self.trades}")
+                if sharpe != 0.0:
+                    print(f"Sharpe: {sharpe:0.3f}")
+                print("=================================\n")
 
-            print("\n=================================")
-            print(f"day: {self.day}, episode: {self.episode}")
-            print(f"begin_total_asset: {self.asset_memory[0]:0.2f}")
-            print(f"end_total_asset: {end_total_asset:0.2f}")
-            print(f"total_reward: {self.reward:0.2f}")
-            print(f"total_cost: {self.cost:0.2f}")
-            print(f"total_trades: {self.trades}")
-            if df_total_value["daily_return"].std() != 0:
-                print(f"Sharpe: {sharpe:0.3f}")
-            print("=================================\n")
+            return self.state.copy(), self.reward, self.terminal, False, {}
 
-            self.step_count = 0
-            self.unique_trades = 0
-            # Usual diagnostic and export code...
+        act_arr = np.asarray(actions)
+        if not np.isfinite(act_arr).all():
+            act_arr = np.where(np.isfinite(act_arr), act_arr, 0.0)
+        act_shares = (act_arr * self.hmax).astype(np.int64)
 
-            return self.state, self.reward, self.terminal, False, {}
+        if self.turbulence_threshold is not None:
+            if self.turbulence >= self.turbulence_threshold:
+                act_shares = np.full(self.stock_dim, -self.hmax, dtype=np.int64)
 
+        prices = self.state[1 : 1 + self.stock_dim]
+        shares = self.state[1 + self.stock_dim : 1 + 2 * self.stock_dim]
+        begin_total_asset = float(self.state[0] + np.dot(prices, shares))
+
+        executed_actions = np.zeros(self.stock_dim, dtype=np.int64)
+        traded_any = False
+
+        # Work on a fresh copy so previous self.state references are never mutated
+        work_state = self.state.copy()
+        w_prices = work_state[1 : 1 + self.stock_dim]
+        w_shares = work_state[1 + self.stock_dim : 1 + 2 * self.stock_dim]
+
+        if (
+            self.turbulence_threshold is not None
+            and self.turbulence >= self.turbulence_threshold
+        ):
+            # Turbulence liquidation: sell all positive holdings with positive finite price
+            valid_sell = (w_prices > 0.0) & np.isfinite(w_prices) & (w_shares > 0.0)
+            if valid_sell.any():
+                sell_shares = w_shares[valid_sell]
+                sell_prices = w_prices[valid_sell]
+                sell_rates = self.sell_cost_pct[valid_sell]
+                proceeds = sell_prices * sell_shares * (1.0 - sell_rates)
+                fees = sell_prices * sell_shares * sell_rates
+
+                work_state[0] += float(proceeds.sum())
+                w_shares[valid_sell] = 0.0
+                self.cost += float(fees.sum())
+                n_sold = int(valid_sell.sum())
+                self.trades += n_sold
+                self.trade_days.add(self._get_date())
+                executed_actions[valid_sell] = -sell_shares.astype(np.int64)
+                traded_any = True
         else:
-            actions = actions * self.hmax
-            actions = actions.astype(int)
-
-            if self.turbulence_threshold is not None:
-                if self.turbulence >= self.turbulence_threshold:
-                    actions = np.array([-self.hmax] * self.stock_dim)
-
-            begin_total_asset = self.state[0] + sum(
-                np.array(self.state[1 : (self.stock_dim + 1)])
-                * np.array(self.state[(self.stock_dim + 1) : (self.stock_dim * 2 + 1)])
+            # Phase 1: vectorized sells first to free cash
+            sell_mask = (
+                (act_shares < 0)
+                & (w_prices > 0.0)
+                & np.isfinite(w_prices)
+                & (w_shares > 0.0)
             )
+            if sell_mask.any():
+                req_sell = (-act_shares[sell_mask]).astype(np.float64)
+                avail_sell = w_shares[sell_mask]
+                sell_shares = np.minimum(req_sell, avail_sell)
+                sell_prices = w_prices[sell_mask]
+                sell_rates = self.sell_cost_pct[sell_mask]
+                proceeds = sell_prices * sell_shares * (1.0 - sell_rates)
+                fees = sell_prices * sell_shares * sell_rates
 
-            argsort_actions = np.argsort(actions)
-            sell_index = argsort_actions[: np.where(actions < 0)[0].shape[0]]
-            buy_index = argsort_actions[::-1][: np.where(actions > 0)[0].shape[0]]
-            isTrade = False
-            for index in sell_index:
-                actions[index] = self._sell_stock(index, actions[index]) * (-1)
-                isTrade = True
-            for index in buy_index:
-                actions[index] = self._buy_stock(index, actions[index])
-                isTrade = True
+                work_state[0] += float(proceeds.sum())
+                w_shares[sell_mask] -= sell_shares
+                self.cost += float(fees.sum())
+                self.trades += int(sell_mask.sum())
+                self.trade_days.add(self._get_date())
+                executed_actions[sell_mask] = -sell_shares.astype(np.int64)
+                traded_any = True
 
-            if(isTrade):
-                self.unique_trades += 1
+            # Phase 2: vectorized fee-aware buys with strict non-negative cash guarantee
+            cash = float(work_state[0])
+            buy_mask = (act_shares > 0) & (w_prices > 0.0) & np.isfinite(w_prices)
+            if cash > 0.0 and buy_mask.any():
+                buy_prices = w_prices[buy_mask]
+                unit_costs = buy_prices * (1.0 + self.buy_cost_pct[buy_mask])
+                valid_u = unit_costs > 0.0
+                if valid_u.all():
+                    affordable = np.floor(cash / unit_costs).astype(np.int64)
+                    req_buy = act_shares[buy_mask]
+                    buy_shares = np.minimum(affordable, req_buy)
+                    buy_amounts = (
+                        buy_prices * buy_shares * (1.0 + self.buy_cost_pct[buy_mask])
+                    )
+                    total_buy = float(buy_amounts.sum())
+                    if total_buy > cash:
+                        # Guard against floating-point rounding overshoot on exact floor boundary
+                        for k in np.flatnonzero(buy_shares > 0):
+                            sh = int(buy_shares[k])
+                            u = float(unit_costs[k])
+                            amt = sh * u
+                            if amt > cash:
+                                sh = int(cash // u)
+                                while sh > 0 and sh * u > cash:
+                                    sh -= 1
+                                buy_shares[k] = sh
+                                amt = sh * u
+                            cash = max(0.0, cash - amt)
+                        buy_amounts = (
+                            buy_prices
+                            * buy_shares
+                            * (1.0 + self.buy_cost_pct[buy_mask])
+                        )
+                        total_buy = float(buy_amounts.sum())
+                    pos_b = buy_shares > 0
+                    if pos_b.any():
+                        work_state[0] = max(0.0, float(work_state[0]) - total_buy)
+                        buy_indices = np.flatnonzero(buy_mask)[pos_b]
+                        final_buy_sh = buy_shares[pos_b]
+                        final_prices = buy_prices[pos_b]
+                        w_shares[buy_indices] += final_buy_sh
+                        self.cost += float(
+                            (
+                                final_prices
+                                * final_buy_sh
+                                * self.buy_cost_pct[buy_indices]
+                            ).sum()
+                        )
+                        self.trades += int(pos_b.sum())
+                        self.trade_days.add(self._get_date())
+                        executed_actions[buy_indices] = final_buy_sh
+                        traded_any = True
 
-            self.actions_memory.append(actions)
+        if traded_any:
+            self.unique_trades += 1
 
-            # next timestep
-            self.day += 1
-            self.data = self.df.loc[self.day, :]
+        self.actions_memory.append(executed_actions)
 
-            if self.turbulence_threshold is not None:
-                if len(self.df.tic.unique()) == 1:
-                    self.turbulence = self.data[self.risk_indicator_col]
-                elif len(self.df.tic.unique()) > 1:
-                    self.turbulence = self.data[self.risk_indicator_col].values[0]
+        # Advance timestep in O(1) and update work_state in-place
+        self.day += 1
+        self._day_idx = (
+            min(self._day_idx + 1, self._num_days - 1) if self._num_days > 0 else 0
+        )
 
-            self.state = self._update_state()
+        if self.turbulence_threshold is not None and self._turbulence_panel is not None:
+            self.turbulence = float(self._turbulence_panel[self._day_idx])
 
-            end_total_asset = self.state[0] + sum(
-                np.array(self.state[1 : (self.stock_dim + 1)])
-                * np.array(self.state[(self.stock_dim + 1) : (self.stock_dim * 2 + 1)])
-            )
+        d = self._day_idx
+        work_state[1 : 1 + self.stock_dim] = self._close_panel[d]
+        if self.tech_indicator_list:
+            work_state[1 + 2 * self.stock_dim : self._min_state_dim] = self._tech_panel[
+                d
+            ].ravel()
+        self.state = work_state
 
-            """
-            profit = end_total_asset - begin_total_asset
-            self.trade_history.append({'profit':profit})
-            """
-            self.asset_memory.append(end_total_asset)
-            self.date_memory.append(self._get_date())
-            self.reward = self._get_reward()
-            self.rewards_memory.append(self.reward)
-            self.state_memory.append(self.state)
+        end_total_asset = float(work_state[0] + np.dot(w_prices, w_shares))
 
-            return self.state, self.reward, self.terminal, False, {}
+        self.asset_memory.append(end_total_asset)
+        self.date_memory.append(self._get_date())
+        self.reward = self._get_reward()
+        self.rewards_memory.append(self.reward)
+        self.state_memory.append(work_state.copy())
+
+        return work_state.copy(), self.reward, self.terminal, False, {}
 
     def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        if seed is not None:
+            self._seed(seed)
         self.day = 0
-        self.data = self.df.loc[self.day, :]
+        self._day_idx = 0
         self.state = self._initiate_state()
-        if self.initial:
-            self.asset_memory = [
-                self.initial_amount
-                + np.sum(
-                    np.array(self.num_stock_shares)
-                    * np.array(self.state[1 : 1 + self.stock_dim])
-                )
-            ]
-        else:
-            previous_total_asset = self.previous_state[0] + sum(
-                np.array(self.state[1 : (self.stock_dim + 1)])
-                * np.array(self.previous_state[(self.stock_dim + 1) : (self.stock_dim * 2 + 1)])
-            )
-            self.asset_memory = [previous_total_asset]
 
-        self.turbulence = 0
-        self.cost = 0
+        self.asset_memory = [self._compute_initial_total_asset()]
+        self.turbulence = 0.0
+        self.reward = 0.0
+        self.cost = 0.0
         self.trades = 0
         self.unique_trades = 0
         self.step_count = 0
@@ -388,70 +659,46 @@ class StockTradingEnvMinTrades(gym.Env):
         self.trade_history = []
         self.trade_days = set()
         self.state_memory = []
-        return self.state, {}
+        self._reset_incremental_stats()
+        return self.state.copy(), {}
 
     def render(self, mode="human", close=False):
         return self.state
 
-    def _initiate_state(self):
+    def _initiate_state(self) -> np.ndarray:
+        buf = np.zeros(self._state_dim_alloc, dtype=np.float64)
+        d = self._day_idx
         if self.initial:
-            if len(self.df.tic.unique()) > 1:
-                state = (
-                    [self.initial_amount]
-                    + self.data.close.values.tolist()
-                    + self.num_stock_shares
-                    + sum([self.data[tech].values.tolist() for tech in self.tech_indicator_list], [])
-                )
-            else:
-                state = (
-                    [self.initial_amount]
-                    + [self.data.close]
-                    + [0] * self.stock_dim
-                    + sum(([self.data[tech]] for tech in self.tech_indicator_list), [])
-                )
+            buf[0] = self.initial_amount
+            buf[1 : 1 + self.stock_dim] = self._close_panel[d]
+            buf[1 + self.stock_dim : 1 + 2 * self.stock_dim] = self.num_stock_shares
         else:
-            if len(self.df.tic.unique()) > 1:
-                state = (
-                    [self.previous_state[0]]
-                    + self.data.close.values.tolist()
-                    + self.previous_state[(self.stock_dim + 1):(self.stock_dim * 2 + 1)]
-                    + sum([self.data[tech].values.tolist() for tech in self.tech_indicator_list], [])
-                )
-            else:
-                state = (
-                    [self.previous_state[0]]
-                    + [self.data.close]
-                    + self.previous_state[(self.stock_dim + 1) : (self.stock_dim * 2 + 1)]
-                    + sum(([self.data[tech]] for tech in self.tech_indicator_list), [])
-                )
-        return state
+            buf[0] = self.previous_state[0]
+            buf[1 : 1 + self.stock_dim] = self._close_panel[d]
+            buf[1 + self.stock_dim : 1 + 2 * self.stock_dim] = self.previous_state[
+                1 + self.stock_dim : 1 + 2 * self.stock_dim
+            ]
+        if self.tech_indicator_list:
+            buf[1 + 2 * self.stock_dim : self._min_state_dim] = self._tech_panel[
+                d
+            ].ravel()
+        return buf
 
-    def _update_state(self):
-        if len(self.df.tic.unique()) > 1:
-            state = (
-                [self.state[0]]
-                + self.data.close.values.tolist()
-                + list(self.state[(self.stock_dim + 1):(self.stock_dim * 2 + 1)])
-                + sum([self.data[tech].values.tolist() for tech in self.tech_indicator_list], [])
-            )
-        else:
-            state = (
-                [self.state[0]]
-                + [self.data.close]
-                + list(self.state[(self.stock_dim + 1) : (self.stock_dim * 2 + 1)])
-                + sum(([self.data[tech]] for tech in self.tech_indicator_list), [])
-            )
-        return state
+    def _update_state(self) -> np.ndarray:
+        buf = self.state.copy()
+        d = self._day_idx
+        buf[1 : 1 + self.stock_dim] = self._close_panel[d]
+        if self.tech_indicator_list:
+            buf[1 + 2 * self.stock_dim : self._min_state_dim] = self._tech_panel[
+                d
+            ].ravel()
+        return buf
 
     def _get_date(self):
-        if len(self.df.tic.unique()) > 1:
-            date = self.data.date.unique()[0]
-        else:
-            date = self.data.date
-        return date
+        return self._dates[self._day_idx]
 
-    def save_state_memory(self):
-        if len(self.df.tic.unique()) > 1:
+    def save_state_memory(self) -> pd.DataFrame:
+        if self._is_multi_tic:
             date_list = self.date_memory[:-1]
             df_date = pd.DataFrame(date_list)
             df_date.columns = ["date"]
@@ -464,20 +711,22 @@ class StockTradingEnvMinTrades(gym.Env):
             df_states = pd.DataFrame({"date": date_list, "states": state_list})
         return df_states
 
-    def save_asset_memory(self):
+    def save_asset_memory(self) -> pd.DataFrame:
         date_list = self.date_memory
         asset_list = self.asset_memory
-        df_account_value = pd.DataFrame({"date": date_list, "account_value": asset_list})
+        df_account_value = pd.DataFrame(
+            {"date": date_list, "account_value": asset_list}
+        )
         return df_account_value
 
-    def save_action_memory(self):
-        if len(self.df.tic.unique()) > 1:
+    def save_action_memory(self) -> pd.DataFrame:
+        if self._is_multi_tic:
             date_list = self.date_memory[:-1]
             df_date = pd.DataFrame(date_list)
             df_date.columns = ["date"]
             action_list = self.actions_memory
             df_actions = pd.DataFrame(action_list)
-            df_actions.columns = self.data.tic.values
+            df_actions.columns = self._tics
             df_actions.index = df_date.date
         else:
             date_list = self.date_memory[:-1]
@@ -490,6 +739,8 @@ class StockTradingEnvMinTrades(gym.Env):
         return [seed]
 
     def get_sb_env(self):
+        from stable_baselines3.common.vec_env import DummyVecEnv
+
         e = DummyVecEnv([lambda: self])
         obs = e.reset()
         return e, obs
