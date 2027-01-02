@@ -1,6 +1,8 @@
 import gzip
 import io
 import json
+import os
+import secrets
 import urllib.request
 
 from flask import Flask
@@ -59,6 +61,22 @@ def httpPost(url, datas: dict, encoding="utf-8") -> dict:
         return ret
     else:
         return None
+
+
+SECRET_KEY_ENV_VAR = "WTPY_SECRET_KEY"
+
+
+def _resolve_secret_key(secret_key=None) -> str:
+    if secret_key is not None:
+        if not isinstance(secret_key, str) or not secret_key.strip():
+            raise ValueError("secret_key must be a non-empty string")
+        return secret_key
+
+    env_key = os.environ.get(SECRET_KEY_ENV_VAR)
+    if env_key is not None and env_key.strip():
+        return env_key
+
+    return secrets.token_hex(32)
 
 
 @singleton
@@ -135,13 +153,19 @@ class WtDtServo:
     def __server_impl__(self, port: int, host: str):
         self.server_inst.run(port=port, host=host)
 
-    def runServer(self, port: int = 8081, host="0.0.0.0", bSync: bool = True):
+    def runServer(
+        self,
+        port: int = 8081,
+        host="0.0.0.0",
+        bSync: bool = True,
+        secret_key: str = None,
+    ):
         if self.remote_api is not None:
             raise Exception("WtDtServo is already in remote mode")
             return
 
         app = Flask(__name__)
-        app.secret_key = "!@#$%^&*()"
+        app.secret_key = _resolve_secret_key(secret_key)
         Compress(app)
 
         self.server_inst = app

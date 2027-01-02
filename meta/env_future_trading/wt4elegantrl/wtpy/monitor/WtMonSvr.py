@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import json
 import os
+import secrets
 import sys
 
 import chardet
@@ -237,8 +238,30 @@ def get_path_tree(root: str, name: str, hasFile: bool = True):
     return ret
 
 
+SECRET_KEY_ENV_VAR = "WTPY_SECRET_KEY"
+
+
+def _resolve_secret_key(secret_key=None) -> str:
+    if secret_key is not None:
+        if not isinstance(secret_key, str) or not secret_key.strip():
+            raise ValueError("secret_key must be a non-empty string")
+        return secret_key
+
+    env_key = os.environ.get(SECRET_KEY_ENV_VAR)
+    if env_key is not None and env_key.strip():
+        return env_key
+
+    return secrets.token_hex(32)
+
+
 class WtMonSvr(WatcherSink):
-    def __init__(self, static_folder: str = "", static_url_path="/", deploy_dir="C:/"):
+    def __init__(
+        self,
+        static_folder: str = "",
+        static_url_path="/",
+        deploy_dir="C:/",
+        secret_key: str = None,
+    ):
         if len(static_folder) == 0:
             static_folder = "static"
 
@@ -261,7 +284,7 @@ class WtMonSvr(WatcherSink):
             static_folder=static_folder,
             static_url_path=static_url_path,
         )
-        app.secret_key = "!@#$%^&*()"
+        app.secret_key = _resolve_secret_key(secret_key)
         Compress(app)
         # app.debug = True
         self.app = app
