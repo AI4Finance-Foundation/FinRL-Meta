@@ -109,24 +109,42 @@ class StockTradingEnv(gym.Env):
             for index in np.where(actions < -min_action)[0]:  # sell_index:
                 if price[index] > 0:  # Sell only if current asset is > 0
                     sell_num_shares = min(self.stocks[index], -actions[index])
-                    self.stocks[index] -= sell_num_shares
-                    self.cash += (
-                        price[index] * sell_num_shares * (1 - self.sell_cost_pct)
-                    )
-                    self.stocks_cool_down[index] = 0
+                    if sell_num_shares > 0:
+                        self.stocks[index] -= sell_num_shares
+                        self.cash += (
+                            price[index] * sell_num_shares * (1 - self.sell_cost_pct)
+                        )
+                        self.stocks_cool_down[index] = 0
             for index in np.where(actions > min_action)[0]:  # buy_index:
                 if (
                     price[index] > 0
                 ):  # Buy only if the price is > 0 (no missing data in this particular date)
-                    buy_num_shares = min(self.cash // price[index], actions[index])
-                    self.stocks[index] += buy_num_shares
-                    self.cash -= price[index] * buy_num_shares * (1 + self.buy_cost_pct)
-                    self.stocks_cool_down[index] = 0
+                    unit_cost = float(price[index]) * (1 + self.buy_cost_pct)
+                    if self.cash > 0 and unit_cost > 0:
+                        buy_num_shares = min(
+                            int(self.cash // unit_cost), int(actions[index])
+                        )
+                        while (
+                            buy_num_shares > 0
+                            and buy_num_shares * unit_cost > self.cash
+                        ):
+                            buy_num_shares -= 1
+                        if buy_num_shares > 0:
+                            self.stocks[index] += buy_num_shares
+                            self.cash -= (
+                                price[index] * buy_num_shares * (1 + self.buy_cost_pct)
+                            )
+                            self.stocks_cool_down[index] = 0
 
         else:  # sell all when turbulence
-            self.cash += (self.stocks * price).sum() * (1 - self.sell_cost_pct)
-            self.stocks[:] = 0
-            self.stocks_cool_down[:] = 0
+            valid_price = price > 0
+            if np.any(valid_price):
+                self.cash += float(
+                    (self.stocks[valid_price] * price[valid_price]).sum()
+                    * (1 - self.sell_cost_pct)
+                )
+                self.stocks[valid_price] = 0
+                self.stocks_cool_down[valid_price] = 0
 
         state = self.get_state(price)
         total_asset = self.cash + (self.stocks * price).sum()
@@ -158,7 +176,29 @@ class StockTradingEnv(gym.Env):
 
     @staticmethod
     def sigmoid_sign(ary, thresh):
-        def sigmoid(x):
-            return 1 / (1 + np.exp(-x * np.e)) - 0.5
+        if np.isscalar(ary) and np.isscalar(thresh):
+            if thresh == 0:
+                return 0.0
+            z = float(ary) / float(thresh) * np.e
+            if z >= 0:
+                return float(1.0 / (1.0 + np.exp(-z)) - 0.5) * thresh
+            exp_z = np.exp(z)
+            return float(exp_z / (1.0 + exp_z) - 0.5) * thresh
 
-        return sigmoid(ary / thresh) * thresh
+        if thresh == 0:
+            return np.zeros_like(ary, dtype=np.float64)
+
+        z = np.asarray(ary, dtype=np.float64) / thresh * np.e
+        safe_pos = np.where(z > 0, z, 0.0)
+        safe_neg = np.where(z < 0, z, 0.0)
+        exp_neg = np.exp(safe_neg)
+        result = (
+            np.where(
+                z >= 0,
+                1.0 / (1.0 + np.exp(-safe_pos)),
+                exp_neg / (1.0 + exp_neg),
+            )
+            - 0.5
+        )
+        result = np.where(np.isnan(z), np.nan, result)
+        return result * thresh
