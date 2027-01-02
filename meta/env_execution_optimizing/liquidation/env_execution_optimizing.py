@@ -226,8 +226,10 @@ class MarketEnvironment:
             if isinstance(action1, np.ndarray):
                 action1 = action1.item()
 
-                # Convert the action to the number of shares to sell in the current step
-            sharesToSellNow1 = self.shares_remaining1 * action1
+            # Convert the action to the number of shares to sell in the current step
+            sharesToSellNow1 = self.shares_remaining1 * float(
+                np.clip(action1, 0.0, 1.0)
+            )
 
             if self.timeHorizon < 2:
                 sharesToSellNow1 = self.shares_remaining1
@@ -239,8 +241,10 @@ class MarketEnvironment:
             if isinstance(action2, np.ndarray):
                 action2 = action2.item()
 
-                # Convert the action to the number of shares to sell in the current step
-            sharesToSellNow2 = self.shares_remaining2 * action2
+            # Convert the action to the number of shares to sell in the current step
+            sharesToSellNow2 = self.shares_remaining2 * float(
+                np.clip(action2, 0.0, 1.0)
+            )
 
             if self.timeHorizon < 2:
                 sharesToSellNow2 = self.shares_remaining2
@@ -433,4 +437,5 @@ class MarketEnvironment:
 
     def stop_transactions(self):
         # Stop transacting
-        self.transacting = False
+        self.transacting1 = False
+        self.transacting2 = False
