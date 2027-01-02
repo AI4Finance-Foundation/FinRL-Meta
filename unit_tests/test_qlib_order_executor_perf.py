@@ -189,6 +189,32 @@ def test_movavg_o1_sliding_window():
     ma.reset()
     assert ma.get() == 0.0
 
+    # Sequence inputs (matching Tianshou MovAvg.add semantics)
+    ma_seq = MovAvg(size=4)
+    ma_seq.add([0.4, 0.2])
+    assert ma_seq.get() == pytest.approx(0.3)
+    ma_seq.add([0.6, 0.8, 1.0])
+    assert ma_seq.get() == pytest.approx(0.65)
+
+    # Evicting inf/nan or extreme outlier must not poison subsequent averages
+    ma_inf = MovAvg(size=2)
+    ma_inf.add(float("inf"))
+    ma_inf.add(1.0)
+    ma_inf.add(2.0)
+    assert ma_inf.get() == pytest.approx(1.5)
+
+    ma_nan = MovAvg(size=2)
+    ma_nan.add(float("nan"))
+    ma_nan.add(3.0)
+    ma_nan.add(5.0)
+    assert ma_nan.get() == pytest.approx(4.0)
+
+    ma_out = MovAvg(size=2)
+    ma_out.add(1e16)
+    ma_out.add(1.0)
+    ma_out.add(1.0)
+    assert ma_out.get() == pytest.approx(1.0)
+
 
 def test_base_executor_non_mutating_and_network_extractor_config(tmp_path, monkeypatch):
     monkeypatch.setattr(exec_mod, "network", _DummyNetNamespace)
@@ -228,6 +254,30 @@ def test_base_executor_non_mutating_and_network_extractor_config(tmp_path, monke
         seed=0,
     )
     assert isinstance(base_loaded.policy, _DummyPolicy)
+
+    # 3) Multi-GPU resolution must propagate resolved cuda:<id> into merged_cfg
+    #    for agent.* policies without mutating caller's resources dict.
+    captured_agent_cfg = {}
+
+    class _DummyAgentModule:
+        @staticmethod
+        def AgentPolicy(cfg):
+            captured_agent_cfg.update(cfg)
+            return _DummyPolicy()
+
+    monkeypatch.setattr(exec_mod, "agent", _DummyAgentModule)
+    monkeypatch.setattr(exec_mod, "get_best_gpu", lambda *args, **kwargs: 2)
+    cuda_resources = {"device": "cuda", "num_cpus": 1}
+    base_gpu = BaseExecutor(
+        log_dir=str(tmp_path / "logs_gpu"),
+        resources=cuda_resources,
+        env_conf={},
+        policy_conf={"name": "AgentPolicy", "config": {"lr": 1e-3}},
+    )
+    assert cuda_resources["device"] == "cuda"
+    assert str(base_gpu.device) == "cuda:2"
+    assert captured_agent_cfg["device"] == "cuda:2"
+    assert captured_agent_cfg["lr"] == 1e-3
 
 
 def test_executor_train_eval_state_isolation_early_stop_and_json(tmp_path, monkeypatch):
@@ -350,3 +400,39 @@ def test_executor_train_eval_state_isolation_early_stop_and_json(tmp_path, monke
         assert json.load(f)["rew"] == 3.0
     assert ex2._loss_mov_avgs["loss"].get() == pytest.approx(0.5)
     assert ex2._train_metric_keys["rew"] == "Train/rew"
+
+    # Repeated train() calls must clear stale _loss_mov_avgs instead of carrying over history
+    eval_scores_2 = iter([8.0, 7.0, 6.0, 5.0, 4.0, 3.0])
+    round_losses = iter([100.0, 100.0, 0.5, 0.5, 0.5, 0.5])
+
+    def fake_round_2(*args, **kwargs):
+        return {"n/st": 2, "rew": 1.0}, {"loss": next(round_losses)}
+
+    def fake_eval_2(
+        order_dir, save_res=False, logdir=None, verbose=True, *args, **kwargs
+    ):
+        return {"rew": next(eval_scores_2)}
+
+    ex2.train_round = fake_round_2
+    ex2.eval = fake_eval_2
+    ex2.train(
+        max_epoch=1,
+        step_per_epoch=2,
+        repeat_per_collect=1,
+        collect_per_step=1,
+        batch_size=4,
+        early_stopping=5,
+        save_checkpoints=False,
+    )
+    assert ex2._loss_mov_avgs["loss"].get() == pytest.approx(100.0)
+
+    ex2.train(
+        max_epoch=1,
+        step_per_epoch=2,
+        repeat_per_collect=1,
+        collect_per_step=1,
+        batch_size=4,
+        early_stopping=5,
+        save_checkpoints=False,
+    )
+    assert ex2._loss_mov_avgs["loss"].get() == pytest.approx(0.5)

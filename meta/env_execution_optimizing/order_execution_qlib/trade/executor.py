@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import random
 from collections import deque
@@ -29,19 +30,56 @@ except ImportError:  # pragma: no cover - optional dependency
     _HAS_TIANSHOU = False
 
     class MovAvg:
-        """O(1) deque-backed moving-average fallback when ``tianshou`` is absent."""
+        """O(1) amortized deque-backed moving-average fallback when ``tianshou`` is absent."""
 
         def __init__(self, size: int = 100) -> None:
             self.size = max(int(size), 1)
             self._buf: deque = deque(maxlen=self.size)
             self._sum: float = 0.0
+            self._adds: int = 0
 
-        def add(self, value: float) -> None:
-            val = float(value)
-            if len(self._buf) == self.size:
-                self._sum -= self._buf[0]
-            self._buf.append(val)
-            self._sum += val
+        def add(self, value: Any) -> None:
+            if isinstance(value, (str, bytes)):
+                vals = [float(value)]
+            else:
+                try:
+                    vals = [float(v) for v in value]
+                except TypeError:
+                    vals = [float(value)]
+            if not vals:
+                return
+
+            need_recompute = not math.isfinite(self._sum)
+            evicted_vals: deque = deque()
+            n_new = len(vals)
+            overflow = len(self._buf) + n_new - self.size
+            if overflow > 0:
+                for _ in range(min(overflow, len(self._buf))):
+                    ev = self._buf.popleft()
+                    evicted_vals.append(ev)
+                    if not math.isfinite(ev):
+                        need_recompute = True
+            for v in vals:
+                if not math.isfinite(v):
+                    need_recompute = True
+                self._buf.append(v)
+
+            self._adds += n_new
+            if need_recompute or self._adds >= self.size:
+                self._sum = math.fsum(self._buf)
+                self._adds = 0
+                return
+
+            for ev in evicted_vals:
+                if abs(ev) > 1e8 * max(abs(self._sum - ev), abs(vals[-1]), 1.0):
+                    self._sum = math.fsum(self._buf)
+                    self._adds = 0
+                    return
+            if evicted_vals:
+                for ev in evicted_vals:
+                    self._sum -= ev
+            for v in vals:
+                self._sum += v
 
         def get(self) -> float:
             return self._sum / len(self._buf) if self._buf else 0.0
@@ -49,6 +87,7 @@ except ImportError:  # pragma: no cover - optional dependency
         def reset(self) -> None:
             self._buf.clear()
             self._sum = 0.0
+            self._adds = 0
 
     tqdm_config: Dict[str, Any] = {}
 
@@ -281,9 +320,11 @@ class BaseExecutor(object):
             if not os.path.exists(self.log_dir):
                 os.makedirs(self.log_dir)
 
-        device_str = resources["device"]
+        resolved_resources = dict(resources)
+        device_str = resolved_resources["device"]
         if device_str == "cuda":
             device_str = "cuda:" + str(get_best_gpu())
+            resolved_resources["device"] = device_str
         self.device = torch.device(device_str)
         if seed is not None:
             setup_seed(seed)
@@ -298,7 +339,7 @@ class BaseExecutor(object):
             if extractor is not None and hasattr(extractor, "device"):
                 extractor.device = self.device
         elif agent is not None and hasattr(agent, policy_conf["name"]):
-            merged_cfg = merge_dicts(policy_conf.get("config", {}), resources)
+            merged_cfg = merge_dicts(policy_conf.get("config", {}), resolved_resources)
             self.policy = getattr(agent, policy_conf["name"])(merged_cfg)
         else:
             assert network_conf is not None
@@ -500,6 +541,7 @@ class Executor(BaseExecutor):
         early_stop_round = 0
         result: Dict[str, Any] = {}
         pbar_cls = tqdm.tqdm if tqdm is not None else _NullTqdm
+        self._loss_mov_avgs.clear()
 
         for epoch in range(1, 1 + max_epoch):
             with pbar_cls(
