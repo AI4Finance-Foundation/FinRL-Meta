@@ -1,13 +1,141 @@
+from __future__ import annotations
+
 import json
 import math
+import os
 from collections import Counter
-from datetime import datetime
+from typing import Any
 
 import numpy as np
 import pandas as pd
 from dateutil.parser import parse
 from pandas import DataFrame as df
-from xlsxwriter import Workbook
+
+try:
+    from xlsxwriter import Workbook
+
+    _HAS_XLSXWRITER = True
+except ImportError:  # pragma: no cover - optional dependency
+    Workbook = Any  # type: ignore[misc, assignment]
+    _HAS_XLSXWRITER = False
+
+
+def _true_runs(mask: np.ndarray):
+    """Return ``(starts, lengths)`` of contiguous True runs in a 1D boolean array."""
+    n = mask.shape[0]
+    if n == 0:
+        empty = np.empty(0, dtype=np.intp)
+        return empty, empty
+    padded = np.empty(n + 2, dtype=np.bool_)
+    padded[0] = False
+    padded[1:-1] = mask
+    padded[-1] = False
+    diffs = np.diff(padded.view(np.int8))
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    return starts, ends - starts
+
+
+def _compute_fund_metrics(
+    df_funds: pd.DataFrame,
+    capital: float = 5000000,
+    rf: float = 0,
+    period: int = 240,
+):
+    """Compute core fund performance series and summary metrics without mutating ``df_funds``."""
+    init_capital = float(capital)
+    if init_capital <= 0.0:
+        raise ValueError("capital must be positive.")
+    annual_days = float(period)
+    days = len(df_funds)
+    if days == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return {
+            "days": 0,
+            "init_capital": init_capital,
+            "ayBal": empty,
+            "ayPreBal": empty,
+            "ayNetVals": empty,
+            "ayDailyReturn": empty,
+            "windays": 0,
+            "total_return": 0.0,
+            "annual_return": 0.0,
+            "win_rate": 0.0,
+            "max_falldown": 0.0,
+            "max_profratio": 0.0,
+            "std": 0.0,
+            "down_std": 0.0,
+            "sharpe_ratio": 0.0,
+            "sortino_ratio": 0.0,
+            "calmar_ratio": 999999.0,
+        }
+
+    ayBal = df_funds["dynbalance"].to_numpy(dtype=np.float64, copy=True) + init_capital
+    ayPreBal = np.empty(days, dtype=np.float64)
+    ayPreBal[0] = init_capital
+    if days > 1:
+        ayPreBal[1:] = ayBal[:-1]
+
+    windays = int(np.count_nonzero(ayBal > ayPreBal))
+    ayNetVals = ayBal / init_capital
+
+    final_nav = float(ayNetVals[-1])
+    if final_nav > 0.0 and annual_days > 0.0:
+        ar = math.pow(final_nav, annual_days / days) - 1.0
+    elif final_nav <= 0.0:
+        ar = -1.0
+    else:
+        ar = 0.0
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ayDailyReturn = np.where(ayPreBal != 0.0, ayBal / ayPreBal - 1.0, 0.0)
+
+    ann_sqrt = math.sqrt(annual_days) if annual_days > 0.0 else 0.0
+    raw_std = float(np.std(ayDailyReturn, ddof=1)) * ann_sqrt if days > 1 else 0.0
+    delta = fmtNAN(raw_std, 0.0)
+
+    neg_rets = ayDailyReturn[ayDailyReturn < 0.0]
+    raw_down_std = (
+        float(np.std(neg_rets, ddof=1)) * ann_sqrt if neg_rets.size > 1 else 0.0
+    )
+    down_delta = fmtNAN(raw_down_std, 0.0)
+
+    sr = (ar - rf) / delta if delta != 0.0 else 9999.0
+
+    running_max = np.maximum.accumulate(ayNetVals)
+    running_min = np.minimum.accumulate(ayNetVals)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        falldown = np.where(
+            running_max != 0.0, (ayNetVals - running_max) / running_max, 0.0
+        )
+        riseup = np.where(
+            running_min != 0.0, (ayNetVals - running_min) / running_min, 0.0
+        )
+    mdd = float(np.max(np.abs(falldown))) if days > 0 else 0.0
+    mup = float(np.max(np.abs(riseup))) if days > 0 else 0.0
+
+    sortino = (ar - rf) / down_delta if down_delta != 0.0 else 0.0
+    calmar = ar / mdd if mdd != 0.0 else 999999.0
+
+    return {
+        "days": days,
+        "init_capital": init_capital,
+        "ayBal": ayBal,
+        "ayPreBal": ayPreBal,
+        "ayNetVals": ayNetVals,
+        "ayDailyReturn": ayDailyReturn,
+        "windays": windays,
+        "total_return": (final_nav - 1.0) * 100.0,
+        "annual_return": ar * 100.0,
+        "win_rate": (windays / days) * 100.0,
+        "max_falldown": mdd * 100.0,
+        "max_profratio": mup * 100.0,
+        "std": delta * 100.0,
+        "down_std": down_delta * 100.0,
+        "sharpe_ratio": sr,
+        "sortino_ratio": sortino,
+        "calmar_ratio": calmar,
+    }
 
 
 class Calculate:
@@ -29,110 +157,124 @@ class Calculate:
         self.period = period
         self.daily_rf = (self.rf + 1) ** (1 / self.period) - 1
 
+    def _ret_array(self) -> np.ndarray:
+        return np.asarray(self.ret, dtype=np.float64)
+
     # 潜在上行比率
     def calculate_upside_ratio(self):
-        acess_return = np.sum(self.ret - self.mar)
-        downside_std = self.ret[self.ret.apply(lambda x: x < 0)].std()
-        upside_ratio = acess_return / downside_std
-        return upside_ratio
+        arr = self._ret_array()
+        acess_return = float(np.sum(arr - self.mar))
+        neg = arr[arr < 0.0]
+        if neg.size <= 1:
+            return np.nan
+        downside_std = float(np.std(neg, ddof=1))
+        if downside_std == 0.0:
+            return np.nan
+        return acess_return / downside_std
 
     # 夏普率
     def sharp_ratio(self):
-        expect_return = self.ret.mean()
-        std = self.ret.std()
-        sharp_ratio = (expect_return - self.daily_rf) / std
-        return sharp_ratio
+        arr = self._ret_array()
+        expect_return = float(np.mean(arr)) if arr.size else np.nan
+        std = float(np.std(arr, ddof=1)) if arr.size > 1 else np.nan
+        return (expect_return - self.daily_rf) / std
 
     # 索提诺比率
     def sortion_ratio(self):
-        expect_return = self.ret.mean()
-        downside_std = self.ret[self.ret.apply(lambda x: x < 0)].std()
-        sortion_ratio = (expect_return - self.daily_rf) / downside_std
-        return sortion_ratio
+        arr = self._ret_array()
+        expect_return = float(np.mean(arr)) if arr.size else np.nan
+        neg = arr[arr < 0.0]
+        if neg.size <= 1:
+            return np.nan
+        downside_std = float(np.std(neg, ddof=1))
+        return (expect_return - self.daily_rf) / downside_std
+
+    def _drawdown_indices(self):
+        arr = self._ret_array()
+        if arr.size == 0:
+            return 0, 0, np.empty(0, dtype=np.float64)
+        nv = np.cumprod(1.0 + arr)
+        peaks = np.maximum.accumulate(nv)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dd = np.where(peaks != 0.0, (peaks - nv) / peaks, 0.0)
+        i = int(np.argmax(dd))
+        if i == 0:
+            return 0, 0, nv
+        j = int(np.argmax(nv[:i]))
+        return i, j, nv
 
     # 最大回撤
     def maxDrawdown(self):
-        ret = (self.ret + 1).cumprod()
-        i = np.argmax((np.maximum.accumulate(ret) - ret) / np.maximum.accumulate(ret))
+        i, j, nv = self._drawdown_indices()
         if i == 0:
             return 0
-        j = np.argmax(ret[:i])
-        return (ret[j] - ret[i]) / ret[j]
+        return float((nv[j] - nv[i]) / nv[j])
 
     def maxDrawdown_time(self):
-        ret = (self.ret + 1).cumprod()
-        i = np.argmax((np.maximum.accumulate(ret) - ret) / np.maximum.accumulate(ret))
-        if i == 0:
-            return 0
-        j = np.argmax(ret[:i])
+        i, j, _ = self._drawdown_indices()
         return i, j
 
     # 卡尔马比率
     def calmar_ratio(self):
         maxdrawdown = Calculate.maxDrawdown(self)
         annual_return = Calculate.get_annual_return(self)
-        calmar_ratio = annual_return / maxdrawdown
-        return calmar_ratio
+        if maxdrawdown == 0:
+            return 0.0
+        return annual_return / maxdrawdown
 
     # 斯特林比率
     def sterling_a_ratio(self):
-        average_drawdown = abs(self.ret.where(self.ret < 0, 0).mean())
+        arr = self._ret_array()
+        average_drawdown = float(abs(np.mean(np.where(arr < 0.0, arr, 0.0))))
         annual_return = Calculate.get_annual_return(self)
-        sterling_a_ratio = (annual_return - self.rf) / average_drawdown
-        return sterling_a_ratio
+        if average_drawdown == 0.0:
+            return 0.0
+        return (annual_return - self.rf) / average_drawdown
 
     # 单笔最大回撤
     def single_largest_maxdrawdown(self):
-        single_largest_mdd = self.ret[self.ret.apply(lambda x: x < 0)]
-        if len(single_largest_mdd) == 0:
-            single_largest_mxd = 0
-            return single_largest_mxd
-        single_largest_mxd = abs(single_largest_mdd.min())
-        return single_largest_mxd
+        arr = self._ret_array()
+        neg = arr[arr < 0.0]
+        if neg.size == 0:
+            return 0
+        return float(abs(np.min(neg)))
 
     # 单笔最大回撤索引
     def single_maxdrawdown_time(self):
-        i = np.argmin(self.ret)
-        return i
+        arr = self._ret_array()
+        if arr.size == 0:
+            return 0
+        return int(np.argmin(arr))
 
     # 年化收益率
     def get_annual_return(self):
-        annual_return = (
-            0
-            if self.trade == 0
-            else ((1 + self.ret.sum()) ** (self.period / self.trade) - 1)
-        )
-        return annual_return
+        if self.trade == 0:
+            return 0
+        total_growth = 1.0 + float(np.sum(self._ret_array()))
+        if total_growth <= 0.0:
+            return -1.0
+        return float(total_growth ** (self.period / self.trade) - 1.0)
 
     # 月化收益率
     def monthly_return(self):
         ann = Calculate.get_annual_return(self)
-        monthly_return = (ann + 1) ** (1 / 12) - 1
-        return monthly_return
+        return float((ann + 1.0) ** (1.0 / 12.0) - 1.0)
 
     # 月平均收益
     def monthly_average_return(self):
-        monthly = self.ret.mean() * (self.period / 12)
-        return monthly
+        arr = self._ret_array()
+        mean_ret = float(np.mean(arr)) if arr.size else 0.0
+        return float(mean_ret * (self.period / 12.0))
 
     # 衰落时间
     def decay_time(self):
-        netvalue = (self.ret + 1).cumprod()
-
-        ser = []
-        temp = netvalue[0]
-        ss = 0
-        for x in netvalue:
-            if x >= temp:
-                ss = 0
-                ser.append(ss)
-                temp = x
-
-            else:
-                ss = ss + 1
-                ser.append(ss)
-        ss = max(pd.Series(ser))
-        return ss
+        arr = self._ret_array()
+        if arr.size == 0:
+            return 0
+        netvalue = np.cumprod(1.0 + arr)
+        running_max = np.maximum.accumulate(netvalue)
+        _, lengths = _true_runs(netvalue < running_max)
+        return int(np.max(lengths)) if lengths.size else 0
 
 
 def fmtNAN(val, defVal=0):
@@ -146,40 +288,33 @@ def continue_trading_analysis(data, x_value) -> dict:
     """
     连续交易分析
     """
-    mean = data["profit"].mean()
-    std = data["profit"].std()
-    z_score = (x_value - mean) / std
-    times = 0
-    win_time = 0
-    ltimes = 0
-    loss_time = 0
-    for i in range(len(data) - 1):
-        sss = data["profit"][i]
-        if sss > 0:
-            times += 1
-            ltimes = 0
-            rem = i
-            if times > win_time:
-                win_time = times
-                con_win_p_end = rem
-        else:
-            times = 0
-            ltimes += 1
-            rem = i
-            if ltimes > loss_time:
-                loss_time = ltimes
-                con_loss_p_end = rem
+    profits = np.asarray(data["profit"], dtype=np.float64)
+    n = profits.shape[0]
+    mean = float(np.mean(profits)) if n > 0 else 0.0
+    std = float(np.std(profits, ddof=1)) if n > 1 else 0.0
+    z_score = (x_value - mean) / std if std != 0.0 else 0.0
+
+    win_starts, win_lens = _true_runs(profits > 0.0)
+    if win_lens.size > 0:
+        best_w = int(np.argmax(win_lens))
+        win_time = int(win_lens[best_w])
+        ws = int(win_starts[best_w])
+        con_win_profit = float(np.sum(profits[ws : ws + win_time]))
+    else:
+        win_time = 0
+        con_win_profit = 0.0
+
+    loss_starts, loss_lens = _true_runs(profits <= 0.0)
+    if loss_lens.size > 0:
+        best_l = int(np.argmax(loss_lens))
+        loss_time = int(loss_lens[best_l])
+        ls = int(loss_starts[best_l])
+        con_lose_loss = float(np.sum(profits[ls : ls + loss_time]))
+    else:
+        loss_time = 0
+        con_lose_loss = 0.0
 
     capital = 500000
-    con_win_profit = (
-        data["profit"].loc[con_win_p_end - win_time + 1 : con_win_p_end]
-    ).sum()
-    con_lose_loss = (
-        data["profit"].loc[con_loss_p_end - loss_time + 1 : con_loss_p_end]
-    ).sum()
-    # con_win_p_end, win_time 连续盈利结束位置，连续盈利最大次数
-    # con_loss_p_end，loss_time 连续亏损结束位置，连续亏损最大次数
-
     cot_profit_ratio = con_win_profit / capital
     loss_profit_ratio = con_lose_loss / capital
 
@@ -207,28 +342,26 @@ def extreme_trading(data, time_of_std=1):
     """
     极端交易分析
     """
-    std = data["profit"].std()
-    df_wins = data[data["profit"] > 0]
-    df_loses = data[data["profit"] <= 0]
-    winamout = df_wins["profit"].sum()  # 毛盈利
-    loseamount = df_loses["profit"].sum()  # 毛亏损
-    trdnetprofit = winamout + loseamount  # 交易净盈亏
-    totaltimes = len(data)  # 总交易次数
-    avgprof = trdnetprofit / totaltimes if totaltimes > 0 else 0  # 单次平均盈亏
+    profits = np.asarray(data["profit"], dtype=np.float64)
+    n = profits.shape[0]
+    std = float(np.std(profits, ddof=1)) if n > 1 else np.nan
+    pos_mask = profits > 0.0
+    winamout = float(np.sum(profits[pos_mask]))
+    loseamount = float(np.sum(profits[~pos_mask]))
+    trdnetprofit = winamout + loseamount
+    avgprof = trdnetprofit / n if n > 0 else 0.0
 
-    # 单笔盈利 + 标准差
+    # 单笔盈利 + 标准差 / - 标准差
     sin_profit_plstd = avgprof + (std * time_of_std)
-    # 单笔盈利 - 标准差
     sin_profit_mistd = avgprof - (std * time_of_std)
 
-    # 极端交易数量
-    extreme_result = data[
-        data["profit"].apply(lambda x: x > sin_profit_plstd or x < sin_profit_mistd)
-    ]
-    extreme_num = len(extreme_result)
-
-    # 极端交易盈亏 1 Std. Deviation of Avg. Trade
-    extreme_profit = 0 if extreme_num == 0 else extreme_result["profit"].sum()
+    if n > 0 and not math.isnan(std):
+        extreme_mask = (profits > sin_profit_plstd) | (profits < sin_profit_mistd)
+        extreme_num = int(np.count_nonzero(extreme_mask))
+        extreme_profit = 0 if extreme_num == 0 else float(np.sum(profits[extreme_mask]))
+    else:
+        extreme_num = 0
+        extreme_profit = 0
 
     result = {
         "1 Std. Deviation of Avg. Trade": nomalize_val(std),
@@ -244,53 +377,39 @@ def average_profit(data):
     """
     连续交易分析之平均收益
     """
-    data = data["profit"]
-    win = 0
-    li = []
-    lose = 0
-    li_2 = []
-    dic = []
-    dicc = []
-    for i in range(1, len(data) - 1):
-        if (data[i] > 0) == (data[i - 1] > 0):
-            if data[i] > 0:
-                c = 1
-                win = win + c
-            else:
-                c = 1
-                lose = lose + c
-            if (data[i] > 0) == ((data[i + 1]) > 0):
-                pass
-            else:
-                if data[i] > 0:
-                    dis = {str(win): data[i - win : i + 1].sum()}
-                    dic.append(dis)
-                    li.append(win)
-                    win = 0
+    profits = np.asarray(data["profit"], dtype=np.float64)
+    win_mask = profits > 0.0
 
-                else:
-                    dis = {str(lose): data[i - lose : i + 1].sum()}
-                    dicc.append(dis)
-                    li_2.append(lose)
-                    lose = 0
-        else:
-            win = 0
-            lose = 0
-    number_win = Counter(li)
-    number_lose = Counter(li_2)
-    ss = pd.DataFrame()
-    for x in dic:
-        df = pd.DataFrame([x])
-        ss = pd.concat([ss, df.T])
-    win_ss = ss.reset_index()
-    win_ss = win_ss.groupby("index").mean()
+    w_starts, w_lens = _true_runs(win_mask)
+    if w_lens.size > 0:
+        w_sums = np.add.reduceat(np.where(win_mask, profits, 0.0), w_starts)
+        max_w = int(np.max(w_lens))
+        w_cnt = np.bincount(w_lens, minlength=max_w + 1)
+        w_tot = np.bincount(w_lens, weights=w_sums, minlength=max_w + 1)
+        w_nz = np.flatnonzero(w_cnt)
+        number_win = Counter({int(k): int(w_cnt[k]) for k in w_nz})
+        win_ss = pd.DataFrame(
+            {0: w_tot[w_nz] / w_cnt[w_nz]}, index=[str(int(k)) for k in w_nz]
+        )
+    else:
+        number_win = Counter()
+        win_ss = pd.DataFrame(columns=[0])
 
-    ss2 = pd.DataFrame()
-    for y in dicc:
-        df = pd.DataFrame([y])
-        ss2 = pd.concat([ss2, df.T])
-    lose_ss = ss2.reset_index()
-    lose_ss = lose_ss.groupby("index").mean()
+    l_starts, l_lens = _true_runs(~win_mask)
+    if l_lens.size > 0:
+        l_sums = np.add.reduceat(np.where(~win_mask, profits, 0.0), l_starts)
+        max_l = int(np.max(l_lens))
+        l_cnt = np.bincount(l_lens, minlength=max_l + 1)
+        l_tot = np.bincount(l_lens, weights=l_sums, minlength=max_l + 1)
+        l_nz = np.flatnonzero(l_cnt)
+        number_lose = Counter({int(k): int(l_cnt[k]) for k in l_nz})
+        lose_ss = pd.DataFrame(
+            {0: l_tot[l_nz] / l_cnt[l_nz]}, index=[str(int(k)) for k in l_nz]
+        )
+    else:
+        number_lose = Counter()
+        lose_ss = pd.DataFrame(columns=[0])
+
     result = {
         "连续盈利次数": number_win,
         "连续亏损次数": number_lose,
@@ -300,18 +419,24 @@ def average_profit(data):
     return result
 
 
-def stat_closes_by_day(df_closes: df, capital) -> df:
-    """
-    按天统计平仓数据
-    """
-    df_closes["day"] = df_closes["opentime"]
-    df_closes["win"] = df_closes["profit"].apply(lambda x: 1 if x > 0 else 0)
-    df_closes["times"] = 1
-    df_closes["gross_profit"] = df_closes["profit"].apply(lambda x: x if x > 0 else 0)
-    df_closes["gross_loss"] = df_closes["profit"].apply(lambda x: x if x < 0 else 0)
-    profit = df_closes.groupby(df_closes["day"]).sum()
+def _stat_closes_by_period(df_closes: pd.DataFrame, period_series, capital) -> df:
+    """Vectorized period aggregation shared by day/month/year close statistics."""
+    work = pd.DataFrame(
+        {
+            "period": period_series,
+            "profit": df_closes["profit"].to_numpy(dtype=np.float64, copy=False),
+        }
+    )
+    profits = work["profit"].to_numpy()
+    work["win"] = (profits > 0.0).astype(np.int64)
+    work["times"] = 1
+    work["gross_profit"] = np.where(profits > 0.0, profits, 0.0)
+    work["gross_loss"] = np.where(profits < 0.0, profits, 0.0)
+
+    profit = work.groupby("period", sort=True).sum()
     profit["win_rate"] = profit["win"] / profit["times"]
     profit["profit_ratio"] = profit["profit"] * 100.0 / capital
+    profit.index.name = None
     res = profit[
         [
             "profit",
@@ -323,63 +448,36 @@ def stat_closes_by_day(df_closes: df, capital) -> df:
         ]
     ]
     return res.iloc[::-1]
+
+
+def stat_closes_by_day(df_closes: df, capital) -> df:
+    """
+    按天统计平仓数据
+    """
+    return _stat_closes_by_period(df_closes, df_closes["opentime"], capital)
 
 
 def stat_closes_by_month(df_closes: df, capital) -> df:
     """
     按月统计平仓数据
     """
-    df_closes["month"] = df_closes["opentime"].apply(lambda x: x.strftime("%Y/%m"))
-    df_closes["win"] = df_closes["profit"].apply(lambda x: 1 if x > 0 else 0)
-    df_closes["times"] = 1
-    df_closes["gross_profit"] = df_closes["profit"].apply(lambda x: x if x > 0 else 0)
-    df_closes["gross_loss"] = df_closes["profit"].apply(lambda x: x if x < 0 else 0)
-    profit = df_closes.groupby(df_closes["month"]).sum()
-    profit["win_rate"] = profit["win"] / profit["times"]
-    profit["profit_ratio"] = profit["profit"] * 100.0 / capital
-    res = profit[
-        [
-            "profit",
-            "gross_profit",
-            "gross_loss",
-            "times",
-            "win_rate",
-            "profit_ratio",
-        ]
-    ]
-    return res.iloc[::-1]
+    months = pd.DatetimeIndex(df_closes["opentime"]).strftime("%Y/%m")
+    return _stat_closes_by_period(df_closes, months, capital)
 
 
 def stat_closes_by_year(df_closes: df, capital) -> df:
     """
     按年统计平仓数据
     """
-    df_closes["year"] = df_closes["opentime"].apply(lambda x: x.strftime("%Y"))
-    df_closes["win"] = df_closes["profit"].apply(lambda x: 1 if x > 0 else 0)
-    df_closes["times"] = 1
-    df_closes["gross_profit"] = df_closes["profit"].apply(lambda x: x if x > 0 else 0)
-    df_closes["gross_loss"] = df_closes["profit"].apply(lambda x: x if x < 0 else 0)
-    profit = df_closes.groupby(df_closes["year"]).sum()
-    profit["win_rate"] = profit["win"] / profit["times"]
-    profit["profit_ratio"] = profit["profit"] * 100.0 / capital
-    res = profit[
-        [
-            "profit",
-            "gross_profit",
-            "gross_loss",
-            "times",
-            "win_rate",
-            "profit_ratio",
-        ]
-    ]
-    return res.iloc[::-1]
+    years = pd.DatetimeIndex(df_closes["opentime"]).strftime("%Y")
+    return _stat_closes_by_period(df_closes, years, capital)
 
 
 def time_analysis(df_closes: df) -> dict:
     """
     时间分析
     """
-    trading_time = df_closes["closebarno"][len(df_closes) - 1] * 5
+    work = df_closes.copy()
 
     def time_trans(x):
         d = x // (24 * 60)
@@ -388,46 +486,47 @@ def time_analysis(df_closes: df) -> dict:
         return str(d), str(h), str(m)
 
     # 转化为日，时，分
+    trading_time = work["closebarno"].iloc[-1] * 5
     s_trading_time = time_trans(trading_time)
 
     # 策略运行时间
-    str_time = (df_closes["closebarno"] - df_closes["openbarno"]).sum() * 5
+    str_time = (work["closebarno"] - work["openbarno"]).sum() * 5
     s_str_time = time_trans(str_time)
     # 比率
-    porition = str_time / trading_time * 100
+    porition = (str_time / trading_time * 100) if trading_time != 0 else 0.0
 
     # 最大空仓时间
-    empty_time = (df_closes["openbarno"].shift(-1) - df_closes["closebarno"]).max() * 5
+    if len(work) > 1:
+        empty_time = (work["openbarno"].shift(-1) - work["closebarno"]).max() * 5
+    else:
+        empty_time = 0
     s_empty_time = time_trans(empty_time)
 
     capital = 500000
-    df_closes["principal"] = df_closes["totalprofit"] + capital
-    df_closes["principal"] = df_closes["principal"].shift(1)
-    input_data = df_closes.fillna(value=500000)
-    ret = input_data["profit"] / input_data["principal"]
+    work["principal"] = (work["totalprofit"] + capital).shift(1)
+    work["principal"] = work["principal"].fillna(value=capital)
+    ret = work["profit"] / work["principal"]
     mar = 0
     rf = 0.02
     period = 240
-    trade = input_data["closebarno"][len(input_data) - 1] / 47
+    trade = work["closebarno"].iloc[-1] / 47
     factors = Calculate(ret, mar, rf, period, trade)
 
     single_drawdown_date = factors.single_maxdrawdown_time()
-    signe_drawdown_date = parse(str(input_data["opentime"][single_drawdown_date]))
+    signe_drawdown_date = parse(str(work["opentime"].iloc[single_drawdown_date]))
 
-    # 最大回撤区间
+    # 最大回撤区间 (always (end_idx, start_idx))
     maxdrawdown_time = factors.maxDrawdown_time()
 
     # 回撤开始日期
-    start_time = maxdrawdown_time[1]
-    start_time = parse(str(input_data["opentime"][start_time]))
+    start_time = parse(str(work["opentime"].iloc[maxdrawdown_time[1]]))
 
     # 回撤结束日期
-    end_time = maxdrawdown_time[0]
-    end_time = parse(str(input_data["opentime"][end_time]))
+    end_time = parse(str(work["opentime"].iloc[maxdrawdown_time[0]]))
 
     # 最大损失日期
-    loss_time_index = np.argmin(input_data["profit"])
-    loss_time = parse(str(input_data["opentime"][loss_time_index]))
+    loss_time_index = int(np.argmin(work["profit"].to_numpy()))
+    loss_time = parse(str(work["opentime"].iloc[loss_time_index]))
 
     result = {
         "交易周期": "(%s)" % ",".join(s_trading_time),
@@ -444,12 +543,12 @@ def time_analysis(df_closes: df) -> dict:
 
 
 def ratio_calculate(data, after_merge, capital=500000, rf=0, period=240) -> dict:
-    data["principal"] = data["totalprofit"] + capital
-    data["principal"] = data["principal"].shift(1)
-    input_data = data.fillna(value=capital)
-    ret = input_data["profit"] / input_data["principal"]
+    work = data.copy()
+    work["principal"] = (work["totalprofit"] + capital).shift(1)
+    work["principal"] = work["principal"].fillna(value=capital)
+    ret = work["profit"] / work["principal"]
     mar = 0
-    trade = input_data["closebarno"][len(input_data) - 1] / 47
+    trade = work["closebarno"].iloc[-1] / 47
     factors = Calculate(ret, mar, rf, period, trade)
     # 潜在上涨比率
     potential_upside_ratio = factors.calculate_upside_ratio()
@@ -496,76 +595,61 @@ def performance_summary(input_data, input_data1, capital=500000, rf=0.00, period
     """
     绩效统计
     """
-    # 指标计算准备
-    input_data["principal"] = input_data["totalprofit"] + capital
-    input_data["principal"] = input_data["principal"].shift(1)
-    input_data = input_data.fillna(value=capital)
-    ret = input_data["profit"] / input_data["principal"]
+    work = input_data.copy()
+    work["principal"] = (work["totalprofit"] + capital).shift(1)
+    work["principal"] = work["principal"].fillna(value=capital)
+    ret = work["profit"] / work["principal"]
     mar = 0
-    trade = len(input_data)
-    # trade = input_data['closebarno'][len(input_data)-1] / 47
+    trade = len(work)
 
-    # 指标class
     factors = Calculate(ret, mar, rf, period, trade)
-    # 毛利
-    profit = input_data[input_data["profit"].apply(lambda x: x >= 0)]
-    total_profit = 0 if len(profit) == 0 else profit["profit"].sum()
-    # 毛损
-    loss = input_data[input_data["profit"].apply(lambda x: x < 0)]
-    total_loss = 0 if len(loss) == 0 else loss["profit"].sum()
-    # 净利
+    profits = work["profit"].to_numpy(dtype=np.float64, copy=False)
+    pos_mask = profits >= 0.0
+    neg_mask = profits < 0.0
+
+    # 毛利 / 毛损 / 净利
+    total_profit = float(np.sum(profits[pos_mask])) if profits.size else 0.0
+    total_loss = float(np.sum(profits[neg_mask])) if profits.size else 0.0
     net_profit = total_profit + total_loss
-    input_data1["adjust_profit"] = (
-        (input_data1["profit"] - input_data1["transaction_fee"])
-        if len(input_data1) > 0
-        else 0
-    )
-    # 调整毛利
-    adjust_profit = input_data1[input_data1["adjust_profit"].apply(lambda x: x >= 0)]
-    total_adjust_profit = (
-        0 if len(adjust_profit) == 0 else adjust_profit["adjust_profit"].sum()
-    )
-    # 调整毛损
-    adjust_loss = input_data1[input_data1["adjust_profit"].apply((lambda x: x < 0))]
-    total_adjust_loss = (
-        0 if len(adjust_loss) == 0 else adjust_loss["adjust_profit"].sum()
-    )
-    # 调整净利
-    adjust_net_profit = total_adjust_profit + total_adjust_loss
-    # 盈利因子
+
+    # 调整毛利 / 调整毛损 / 调整净利
+    if len(input_data1) > 0:
+        adj_profits = input_data1["profit"].to_numpy(
+            dtype=np.float64, copy=False
+        ) - input_data1["transaction_fee"].to_numpy(dtype=np.float64, copy=False)
+        total_adjust_profit = float(np.sum(adj_profits[adj_profits >= 0.0]))
+        total_adjust_loss = float(np.sum(adj_profits[adj_profits < 0.0]))
+        adjust_net_profit = total_adjust_profit + total_adjust_loss
+        paid_trading_fee = float(np.sum(input_data1["transaction_fee"].to_numpy()))
+    else:
+        total_adjust_profit = 0.0
+        total_adjust_loss = 0.0
+        adjust_net_profit = 0.0
+        paid_trading_fee = 0.0
+
+    # 盈利因子 / 调整盈利因子
     profit_factor = 0 if total_loss == 0 else np.abs(total_profit / total_loss)
-    # 调整盈利因子
     adjust_profit_factor = (
         0 if total_adjust_loss == 0 else np.abs(total_adjust_profit / total_adjust_loss)
     )
-    # 最大持有合约数量
     max_holding_number = 1
-    # 已付手续费
-    paid_trading_fee = (
-        input_data1["transaction_fee"].sum() if len(input_data1) > 0 else 0
-    )
+
     # 单笔最大亏损
-    single_loss = input_data[input_data["profit"].apply(lambda x: x < 0)]
     single_largest_loss = (
-        0 if len(single_loss) == 0 else abs(single_loss["profit"].min())
+        0.0 if not np.any(neg_mask) else float(abs(np.min(profits[neg_mask])))
     )
-    # 平仓交易最大亏损
     trading_loss = single_largest_loss
-    # 平仓交易最大亏损比
     trading_loss_rate = trading_loss / capital
-    # 年化收益率
+
     annual_ret = factors.get_annual_return()
-    # 月化收益率
     monthly_return = factors.monthly_return()
-    # 月平均收益
     monthly_average_return = factors.monthly_average_return()
 
-    # 结果封装字典
     result = {
         "毛利": total_profit,
         "毛损": total_loss,
         "净利": net_profit,
-        "调整毛利": adjust_net_profit,
+        "调整毛利": total_adjust_profit,
         "调整毛损": total_adjust_loss,
         "调整净利": adjust_net_profit,
         "盈利因子": profit_factor,
@@ -583,82 +667,71 @@ def performance_summary(input_data, input_data1, capital=500000, rf=0.00, period
 
 
 def do_trading_analyze(df_closes, df_funds):
-    df_wins = df_closes[df_closes["profit"] > 0]
-    df_loses = df_closes[df_closes["profit"] <= 0]
+    profits = df_closes["profit"].to_numpy(dtype=np.float64, copy=False)
+    win_mask = profits > 0.0
+    lose_mask = ~win_mask
 
-    ay_WinnerBarCnts = df_wins["closebarno"] - df_wins["openbarno"]
-    ay_LoserBarCnts = df_loses["closebarno"] - df_loses["openbarno"]
+    open_bars = df_closes["openbarno"].to_numpy(dtype=np.float64, copy=False)
+    close_bars = df_closes["closebarno"].to_numpy(dtype=np.float64, copy=False)
+    hold_bars = close_bars - open_bars
 
-    total_winbarcnts = ay_WinnerBarCnts.sum()
-    total_losebarcnts = ay_LoserBarCnts.sum()
+    totaltimes = int(profits.shape[0])
+    wintimes = int(np.count_nonzero(win_mask))
+    losetimes = totaltimes - wintimes
 
-    total_fee = df_funds.iloc[-1]["fee"]
+    total_winbarcnts = float(np.sum(hold_bars[win_mask])) if wintimes > 0 else 0.0
+    total_losebarcnts = float(np.sum(hold_bars[lose_mask])) if losetimes > 0 else 0.0
 
-    totaltimes = len(df_closes)  # 总交易次数
-    wintimes = len(df_wins)  # 盈利次数
-    losetimes = len(df_loses)  # 亏损次数
-    winamout = df_wins["profit"].sum()  # 毛盈利
-    loseamount = df_loses["profit"].sum()  # 毛亏损
-    trdnetprofit = winamout + loseamount  # 交易净盈亏
-    accnetprofit = trdnetprofit - total_fee  # 账户净盈亏
-    winrate = (wintimes / totaltimes) if totaltimes > 0 else 0  # 胜率
-    avgprof = (trdnetprofit / totaltimes) if totaltimes > 0 else 0  # 单次平均盈亏
-    avgprof_win = (winamout / wintimes) if wintimes > 0 else 0  # 单次盈利均值
-    avgprof_lose = (loseamount / losetimes) if losetimes > 0 else 0  # 单次亏损均值
-    winloseratio = (
-        abs(avgprof_win / avgprof_lose) if avgprof_lose != 0 else "N/A"
-    )  # 单次盈亏均值比
+    total_fee = float(df_funds["fee"].iloc[-1]) if len(df_funds) > 0 else 0.0
 
-    # 单笔最大盈利交易
-    largest_profit = df_wins["profit"].max()
-    # 单笔最大亏损交易
-    largest_loss = df_loses["profit"].min()
-    # 交易的平均持仓K线根数
-    avgtrd_hold_bar = (
-        0
-        if totaltimes == 0
-        else ((df_closes["closebarno"] - df_closes["openbarno"]).sum()) / totaltimes
-    )
-    # 平均空仓K线根数
-    avb = (df_closes["openbarno"].shift(-1) - df_closes["closebarno"]).dropna()
-    avgemphold_bar = 0 if len(df_closes) == 0 else avb.sum() / len(df_closes)
+    winamout = float(np.sum(profits[win_mask])) if wintimes > 0 else 0.0
+    loseamount = float(np.sum(profits[lose_mask])) if losetimes > 0 else 0.0
+    trdnetprofit = winamout + loseamount
+    accnetprofit = trdnetprofit - total_fee
+    winrate = (wintimes / totaltimes) if totaltimes > 0 else 0.0
+    avgprof = (trdnetprofit / totaltimes) if totaltimes > 0 else 0.0
+    avgprof_win = (winamout / wintimes) if wintimes > 0 else 0.0
+    avgprof_lose = (loseamount / losetimes) if losetimes > 0 else 0.0
+    winloseratio = abs(avgprof_win / avgprof_lose) if avgprof_lose != 0 else "N/A"
 
-    # 两笔盈利交易之间的平均空仓K线根数
-    win_holdbar_situ = (df_wins["openbarno"].shift(-1) - df_wins["closebarno"]).dropna()
-    winempty_avgholdbar = (
-        0 if len(df_wins) == 0 else win_holdbar_situ.sum() / len(df_wins)
-    )
-    # 两笔亏损交易之间的偶平均空仓K线根数
-    loss_holdbar_situ = (
-        df_loses["openbarno"].shift(-1) - df_loses["closebarno"]
-    ).dropna()
-    lossempty_avgholdbar = (
-        0 if len(df_loses) == 0 else loss_holdbar_situ.sum() / len(df_loses)
-    )
+    largest_profit = float(np.max(profits[win_mask])) if wintimes > 0 else np.nan
+    largest_loss = float(np.min(profits[lose_mask])) if losetimes > 0 else np.nan
+    avgtrd_hold_bar = (float(np.sum(hold_bars)) / totaltimes) if totaltimes > 0 else 0.0
 
-    max_consecutive_wins = 0  # 最大连续盈利次数
-    max_consecutive_loses = 0  # 最大连续亏损次数
+    if totaltimes > 1:
+        gaps = open_bars[1:] - close_bars[:-1]
+        valid_gaps = gaps[~np.isnan(gaps)]
+        avgemphold_bar = float(np.sum(valid_gaps)) / totaltimes
+    else:
+        avgemphold_bar = 0.0
+
+    if wintimes > 1:
+        win_open = open_bars[win_mask]
+        win_close = close_bars[win_mask]
+        win_gaps = win_open[1:] - win_close[:-1]
+        valid_wg = win_gaps[~np.isnan(win_gaps)]
+        winempty_avgholdbar = float(np.sum(valid_wg)) / wintimes
+    else:
+        winempty_avgholdbar = 0.0
+
+    if losetimes > 1:
+        lose_open = open_bars[lose_mask]
+        lose_close = close_bars[lose_mask]
+        lose_gaps = lose_open[1:] - lose_close[:-1]
+        valid_lg = lose_gaps[~np.isnan(lose_gaps)]
+        lossempty_avgholdbar = float(np.sum(valid_lg)) / losetimes
+    else:
+        lossempty_avgholdbar = 0.0
+
+    _, win_run_lens = _true_runs(win_mask)
+    _, lose_run_lens = _true_runs(lose_mask)
+    max_consecutive_wins = int(np.max(win_run_lens)) if win_run_lens.size else 0
+    max_consecutive_loses = int(np.max(lose_run_lens)) if lose_run_lens.size else 0
 
     avg_bars_in_winner = total_winbarcnts / wintimes if wintimes > 0 else "N/A"
     avg_bars_in_loser = total_losebarcnts / losetimes if losetimes > 0 else "N/A"
 
-    consecutive_wins = 0
-    consecutive_loses = 0
-
-    for idx, row in df_closes.iterrows():
-        profit = row["profit"]
-        if profit > 0:
-            consecutive_wins += 1
-            consecutive_loses = 0
-        else:
-            consecutive_wins = 0
-            consecutive_loses += 1
-
-        max_consecutive_wins = max(max_consecutive_wins, consecutive_wins)
-        max_consecutive_loses = max(max_consecutive_loses, consecutive_loses)
-
     summary = dict()
-
     summary["交易总数量"] = totaltimes
     summary["盈利交易次数"] = wintimes
     summary["亏损交易次数"] = losetimes
@@ -698,8 +771,8 @@ def trading_analyze(workbook: Workbook, df_closes, df_funds, capital=500000):
 
     every_series_profit = res.get("每个序列平均收益")
     every_series_profit = every_series_profit.reset_index()
-    df["index"] = df["index"].apply(lambda x: int(x))
-    every_series_profit["index"] = every_series_profit["index"].apply(lambda x: int(x))
+    df["index"] = df["index"].astype(int)
+    every_series_profit["index"] = every_series_profit["index"].astype(int)
     f_result = df.merge(every_series_profit)
     f_result = f_result.sort_values("index")
     f_result.columns = ["连续次数", "出现次数", "每个序列平均收益"]
@@ -711,8 +784,8 @@ def trading_analyze(workbook: Workbook, df_closes, df_funds, capital=500000):
 
     every_series_loss = res.get("每个序列平均亏损")
     every_series_loss = every_series_loss.reset_index()
-    df_2["index"] = df_2["index"].apply(lambda x: int(x))
-    every_series_loss["index"] = every_series_loss["index"].apply(lambda x: int(x))
+    df_2["index"] = df_2["index"].astype(int)
+    every_series_loss["index"] = every_series_loss["index"].astype(int)
     f_2_result = df_2.merge(every_series_loss)
     f_2_result = f_2_result.sort_values("index")
     f_2_result.columns = ["连续次数", "出现次数", "每个序列平均亏损"]
@@ -724,8 +797,9 @@ def trading_analyze(workbook: Workbook, df_closes, df_funds, capital=500000):
     ss = extreme_trading(df_closes)
     extre_pro = ss.get("单笔净利 +1倍标准差")
     extre_los = ss.get("单笔盈利 - 标准差")
-    data1 = df_closes[df_closes["profit"].apply(lambda x: x > extre_pro)]
-    data2 = df_closes[df_closes["profit"].apply(lambda x: x < extre_los)]
+    profits = df_closes["profit"]
+    data1 = df_closes[profits > extre_pro]
+    data2 = df_closes[profits < extre_los]
     ss_1 = extreme_trading(data1)
     ss_2 = extreme_trading(data2)
     ss_1 = pd.DataFrame([ss_1]).T
@@ -768,9 +842,10 @@ def trading_analyze(workbook: Workbook, df_closes, df_funds, capital=500000):
     worksheet = workbook.add_worksheet("交易分析")
 
     trade_s = do_trading_analyze(df_closes, df_funds)
-    data_1 = df_closes[df_closes["direct"].apply(lambda x: "LONG" in x)]
+    direct_str = df_closes["direct"].astype(str)
+    data_1 = df_closes[direct_str.str.contains("LONG", regex=False)]
     trade_s_long = do_trading_analyze(data_1, df_funds)
-    data_2 = df_closes[df_closes["direct"].apply(lambda x: "SHORT" in x)]
+    data_2 = df_closes[direct_str.str.contains("SHORT", regex=False)]
     trade_s_short = do_trading_analyze(data_2, df_funds)
     trade_s = trade_s.merge(trade_s_long, how="inner", on="index")
     trade_s = trade_s.merge(trade_s_short, how="inner", on="index")
@@ -878,10 +953,12 @@ def trading_analyze(workbook: Workbook, df_closes, df_funds, capital=500000):
     # 周期分析
     worksheet = workbook.add_worksheet("周期分析")
 
-    df_closes["opentime"] = df_closes["opentime"].apply(
-        lambda x: parse(str(int(x / 10000)))
+    closes_period = df_closes.copy()
+    closes_period["opentime"] = pd.to_datetime(
+        (closes_period["opentime"] // 10000).astype(int).astype(str),
+        format="%Y%m%d",
     )
-    res = stat_closes_by_day(df_closes.copy(), capital)
+    res = stat_closes_by_day(closes_period, capital)
     worksheet.write_row("A1", ["日度绩效分析"], title_format)
     worksheet.write_row(
         "A3",
@@ -897,7 +974,7 @@ def trading_analyze(workbook: Workbook, df_closes, df_funds, capital=500000):
     worksheet.write_column("G4", res["win_rate"] * 100, value_format)
 
     next_row = 5 + len(res)
-    res = stat_closes_by_month(df_closes.copy(), capital)
+    res = stat_closes_by_month(closes_period, capital)
     worksheet.write_row("A%d" % (next_row + 1), ["月度绩效分析"], title_format)
     worksheet.write_row(
         "A%d" % (next_row + 3),
@@ -913,7 +990,7 @@ def trading_analyze(workbook: Workbook, df_closes, df_funds, capital=500000):
     worksheet.write_column("G%d" % (next_row + 4), res["win_rate"] * 100, value_format)
 
     next_row = next_row + 4 + len(res)
-    res = stat_closes_by_year(df_closes.copy(), capital)
+    res = stat_closes_by_year(closes_period, capital)
     worksheet.write_row("A%d" % (next_row + 1), ["年度绩效分析"], title_format)
     worksheet.write_row(
         "A%d" % (next_row + 3),
@@ -935,17 +1012,15 @@ def strategy_analyze(
     """
     策略分析
     """
-
+    actions = df_trades["action"].astype(str)
     # 截取开仓明细
-    data1_open = df_trades[
-        df_trades["action"].apply(lambda x: "OPEN" in x)
-    ].reset_index()
-    data1_open = data1_open.drop(columns=["index"])
+    data1_open = df_trades[actions.str.contains("OPEN", regex=False)].reset_index(
+        drop=True
+    )
     # 截取平仓明细
-    data1_close = df_trades[
-        df_trades["action"].apply(lambda x: "CLOSE" in x)
-    ].reset_index()
-    data1_close = data1_close.drop(columns=["index"])
+    data1_close = df_trades[actions.str.contains("CLOSE", regex=False)].reset_index(
+        drop=True
+    )
 
     # 将平仓明细字段重命名，并跟开仓明细合并成一个大表
     data1_close = data1_close.rename(
@@ -973,18 +1048,20 @@ def strategy_analyze(
     # 合并数据
     after_merge = pd.merge(df_closes, clean_data, how="inner", on="opentime")
 
-    data_long = df_closes[
-        df_closes["direct"].apply(lambda x: "LONG" in x)
-    ].reset_index()
+    direct_closes = df_closes["direct"].astype(str)
+    direct_merge = after_merge["direct"].astype(str)
+    data_long = df_closes[direct_closes.str.contains("LONG", regex=False)].reset_index(
+        drop=True
+    )
     after_merge_long = after_merge[
-        after_merge["direct"].apply(lambda x: "LONG" in x)
-    ].reset_index()
+        direct_merge.str.contains("LONG", regex=False)
+    ].reset_index(drop=True)
     data_short = df_closes[
-        df_closes["direct"].apply(lambda x: "SHORT" in x)
-    ].reset_index()
+        direct_closes.str.contains("SHORT", regex=False)
+    ].reset_index(drop=True)
     after_merge_short = after_merge[
-        after_merge["direct"].apply(lambda x: "SHORT" in x)
-    ].reset_index()
+        direct_merge.str.contains("SHORT", regex=False)
+    ].reset_index(drop=True)
 
     # 全部平仓明细进行绩效分析
     result1 = performance_summary(
@@ -1117,6 +1194,7 @@ def strategy_analyze(
 
 
 def output_closes(workbook: Workbook, df_closes: df, capital=500000):
+    df_closes = df_closes.copy()
     worksheet = workbook.add_worksheet("交易列表")
     title_format = workbook.add_format(
         {
@@ -1148,11 +1226,11 @@ def output_closes(workbook: Workbook, df_closes: df, capital=500000):
         }
     )
 
-    df_closes["entrytime"] = df_closes["opentime"].apply(
-        lambda x: datetime.strptime(str(x), "%Y%m%d%H%M")
+    df_closes["entrytime"] = pd.to_datetime(
+        df_closes["opentime"].astype(str), format="%Y%m%d%H%M"
     )
-    df_closes["exittime"] = df_closes["closetime"].apply(
-        lambda x: datetime.strptime(str(x), "%Y%m%d%H%M")
+    df_closes["exittime"] = pd.to_datetime(
+        df_closes["closetime"].astype(str), format="%Y%m%d%H%M"
     )
 
     worksheet.write_row("A1", ["交易列表"], title_format)
@@ -1190,14 +1268,14 @@ def output_closes(workbook: Workbook, df_closes: df, capital=500000):
     worksheet.write_column("C4", df_closes["direct"], value_format)
     worksheet.write_column("D4", df_closes["entrytime"], time_format)
     worksheet.write_column("E4", df_closes["openprice"], value_format)
-    ay = df_closes["entertag"].apply(
-        lambda x: x if type(x) == str else "" if math.isnan(x) else x
+    ay = df_closes["entertag"].map(
+        lambda x: x if isinstance(x, str) else ("" if pd.isna(x) else x)
     )
     worksheet.write_column("F4", ay, value_format)
     worksheet.write_column("G4", df_closes["exittime"], time_format)
     worksheet.write_column("H4", df_closes["closeprice"], value_format)
-    ay = df_closes["exittag"].apply(
-        lambda x: x if type(x) == str else "" if math.isnan(x) else x
+    ay = df_closes["exittag"].map(
+        lambda x: x if isinstance(x, str) else ("" if pd.isna(x) else x)
     )
     worksheet.write_column("I4", ay, value_format)
 
@@ -1216,85 +1294,19 @@ def summary_analyze(df_funds: df, capital=5000000, rf=0, period=240) -> dict:
     """
     概要分析
     """
-    init_capital = capital
-    annual_days = period
-    days = len(df_funds)
-
-    # 先做资金统计吧
-    print("anayzing fund data……")
-    df_funds["dynbalance"] += init_capital
-    ayBal = df_funds["dynbalance"]  # 每日期末动态权益
-
-    # 生成每日期初动态权益
-    ayPreBal = np.array(ayBal.tolist()[:-1])
-    ayPreBal = np.insert(ayPreBal, 0, init_capital)  # 每日期初权益
-    df_funds["prebalance"] = ayPreBal
-
-    # 统计期末权益大于期初权益的天数，即盈利天数
-    windays = len(df_funds[df_funds["dynbalance"] > df_funds["prebalance"]])
-
-    # 每日净值
-    ayNetVals = ayBal / init_capital
-
-    ar = (
-        math.pow(ayNetVals.iloc[-1], annual_days / days) - 1
-    )  # 年化收益率=总收益率^(年交易日天数/统计天数)
-    ayDailyReturn = ayBal / ayPreBal - 1  # 每日收益率
-    delta = fmtNAN(
-        ayDailyReturn.std(axis=0) * math.pow(annual_days, 0.5), 0
-    )  # 年化标准差=每日收益率标准差*根号下(年交易日天数)
-    down_delta = fmtNAN(
-        ayDailyReturn[ayDailyReturn < 0].std(axis=0) * math.pow(annual_days, 0.5),
-        0,
-    )  # 下行标准差=每日亏损收益率标准差*根号下(年交易日天数)
-
-    # sharpe率
-    if delta != 0.0:
-        sr = (ar - rf) / delta
-    else:
-        sr = 9999.0
-
-    # 计算最大回撤和最大上涨
-    maxub = ayNetVals[0]
-    minub = maxub
-    mdd = 0.0
-    midd = 0.0
-    mup = 0.0
-    for idx in range(1, len(ayNetVals)):
-        maxub = max(maxub, ayNetVals[idx])
-        minub = min(minub, ayNetVals[idx])
-        profit = (ayNetVals[idx] - ayNetVals[idx - 1]) / ayNetVals[idx - 1]
-        falldown = (ayNetVals[idx] - maxub) / maxub
-        riseup = (ayNetVals[idx] - minub) / minub
-        if profit <= 0:
-            midd = max(midd, abs(profit))
-            mdd = max(mdd, abs(falldown))
-        else:
-            mup = max(mup, abs(riseup))
-    # 索提诺比率
-    if down_delta != 0.0:
-        sortino = (ar - rf) / down_delta
-    else:
-        sortino = 0.0
-    if mdd != 0.0:
-        calmar = ar / mdd
-    else:
-        calmar = 999999.0
-
-    # key_indicator = ['交易天数', '累积收益（%）', '年化收益率（%）', '胜率（%）', '最大回撤（%）', '最大上涨（%）', '标准差（%）',
-    #         '下行波动率（%）', 'Sharpe比率', 'Sortino比率', 'Calmar比率']
+    m = _compute_fund_metrics(df_funds, capital=capital, rf=rf, period=period)
     return {
-        "days": days,
-        "total_return": (ayNetVals.iloc[-1] - 1) * 100,
-        "annual_return": ar * 100,
-        "win_rate": (windays / days) * 100,
-        "max_falldown": mdd * 100,
-        "max_profratio": mup * 100,
-        "std": delta * 100,
-        "down_std": down_delta * 100,
-        "sharpe_ratio": sr,
-        "sortino_ratio": sortino,
-        "calmar_ratio": calmar,
+        "days": m["days"],
+        "total_return": m["total_return"],
+        "annual_return": m["annual_return"],
+        "win_rate": m["win_rate"],
+        "max_falldown": m["max_falldown"],
+        "max_profratio": m["max_profratio"],
+        "std": m["std"],
+        "down_std": m["down_std"],
+        "sharpe_ratio": m["sharpe_ratio"],
+        "sortino_ratio": m["sortino_ratio"],
+        "calmar_ratio": m["calmar_ratio"],
     }
 
 
@@ -1302,70 +1314,13 @@ def funds_analyze(workbook: Workbook, df_funds: df, capital=5000000, rf=0, perio
     """
     逐日资金分析
     """
-    init_capital = capital
-    annual_days = period
-    days = len(df_funds)
-
-    # 先做资金统计吧
-    print("anayzing fund data……")
-    df_funds["dynbalance"] += init_capital
-    ayBal = df_funds["dynbalance"]  # 每日期末动态权益
-
-    # 生成每日期初动态权益
-    ayPreBal = np.array(ayBal.tolist()[:-1])
-    ayPreBal = np.insert(ayPreBal, 0, init_capital)  # 每日期初权益
-    df_funds["prebalance"] = ayPreBal
-
-    # 统计期末权益大于期初权益的天数，即盈利天数
-    windays = len(df_funds[df_funds["dynbalance"] > df_funds["prebalance"]])
-
-    # 每日净值
-    ayNetVals = ayBal / init_capital
-
-    ar = (
-        math.pow(ayNetVals.iloc[-1], annual_days / days) - 1
-    )  # 年化收益率=总收益率^(年交易日天数/统计天数)
-    ayDailyReturn = ayBal / ayPreBal - 1  # 每日收益率
-    delta = fmtNAN(
-        ayDailyReturn.std(axis=0) * math.pow(annual_days, 0.5), 0
-    )  # 年化标准差=每日收益率标准差*根号下(年交易日天数)
-    down_delta = fmtNAN(
-        ayDailyReturn[ayDailyReturn < 0].std(axis=0) * math.pow(annual_days, 0.5),
-        0,
-    )  # 下行标准差=每日亏损收益率标准差*根号下(年交易日天数)
-
-    # sharpe率
-    if delta != 0.0:
-        sr = (ar - rf) / delta
-    else:
-        sr = 9999.0
-
-    # 计算最大回撤和最大上涨
-    maxub = ayNetVals[0]
-    minub = maxub
-    mdd = 0.0
-    midd = 0.0
-    mup = 0.0
-    for idx in range(1, len(ayNetVals)):
-        maxub = max(maxub, ayNetVals[idx])
-        minub = min(minub, ayNetVals[idx])
-        profit = (ayNetVals[idx] - ayNetVals[idx - 1]) / ayNetVals[idx - 1]
-        falldown = (ayNetVals[idx] - maxub) / maxub
-        riseup = (ayNetVals[idx] - minub) / minub
-        if profit <= 0:
-            midd = max(midd, abs(profit))
-            mdd = max(mdd, abs(falldown))
-        else:
-            mup = max(mup, abs(riseup))
-    # 索提诺比率
-    if down_delta != 0.0:
-        sortino = (ar - rf) / down_delta
-    else:
-        sortino = 0.0
-    if mdd != 0.0:
-        calmar = ar / mdd
-    else:
-        calmar = 999999.0
+    m = _compute_fund_metrics(df_funds, capital=capital, rf=rf, period=period)
+    days = m["days"]
+    init_capital = m["init_capital"]
+    ayBal = m["ayBal"]
+    ayPreBal = m["ayPreBal"]
+    ayNetVals = m["ayNetVals"]
+    ayDailyReturn = m["ayDailyReturn"]
 
     # 输出到excel
     sheetName = "逐日绩效概览"
@@ -1451,16 +1406,16 @@ def funds_analyze(workbook: Workbook, df_funds: df, capital=5000000, rf=0, perio
         "Calmar比率",
     ]
     key_data = [
-        (ayNetVals.iloc[-1] - 1) * 100,
-        ar * 100,
-        (windays / days) * 100,
-        mdd * 100,
-        mup * 100,
-        delta * 100,
-        down_delta * 100,
-        sr,
-        sortino,
-        calmar,
+        m["total_return"],
+        m["annual_return"],
+        m["win_rate"],
+        m["max_falldown"],
+        m["max_profratio"],
+        m["std"],
+        m["down_std"],
+        m["sharpe_ratio"],
+        m["sortino_ratio"],
+        m["calmar_ratio"],
     ]
     worksheet.write_row("A2", key_indicator, indicator_format)
     worksheet.write_column("A3", [days], fund_data_format)
@@ -1507,8 +1462,6 @@ def funds_analyze(workbook: Workbook, df_funds: df, capital=5000000, rf=0, perio
     worksheet.merge_range("L1:L2", "历史最大累计回撤", title_format2)
     worksheet.merge_range("M1:M2", "最大单日回撤", title_format2)
     worksheet.merge_range("N1:N2", "衰落时间", title_format2)
-    # worksheet.merge_range('O1:O2', 'IF指数', title_format2)
-    # worksheet.merge_range('P1:P2', 'IF净值', title_format2)
 
     #  写入内容  #
     profit_format = workbook.add_format(
@@ -1539,12 +1492,11 @@ def funds_analyze(workbook: Workbook, df_funds: df, capital=5000000, rf=0, perio
         }
     )
 
-    ayDates = df_funds["date"].apply(
-        lambda x: str(x)[:4] + "/" + str(x)[4:6] + "/" + str(x)[6:8]
-    )
+    date_str = df_funds["date"].astype(str)
+    ayDates = date_str.str[:4] + "/" + date_str.str[4:6] + "/" + date_str.str[6:8]
     worksheet.write_column("A3", ayDates, date_format)
     worksheet.write_column("B3", range(len(df_funds)), fund_data_format)
-    initial = [init_capital] * len(df_funds)
+    initial = np.full(days, init_capital, dtype=np.float64)
     worksheet.write_column("C3", initial, fund_data_format)
     worksheet.write_column("D3", "/", fund_data_format)
     worksheet.write_column("E3", ayBal, fund_data_format)
@@ -1552,22 +1504,26 @@ def funds_analyze(workbook: Workbook, df_funds: df, capital=5000000, rf=0, perio
     worksheet.write_column("G3", ayNetVals, fund_data_format_4)
     worksheet.write_column("H3", ayBal - ayPreBal, profit_format)
     worksheet.write_column("I3", ayDailyReturn, percent_format)
-    #  计算峰值
+    #  计算峰值 (reuse single maximum.accumulate)
     upper = np.maximum.accumulate(ayNetVals)
     worksheet.write_column("J3", upper, fund_data_format_4)
     #  回撤指标
-    temp = 1 - (ayNetVals) / (np.maximum.accumulate(ayNetVals))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        temp = np.where(upper != 0.0, 1.0 - ayNetVals / upper, 0.0)
     worksheet.write_column("K3", temp, percent_format)
     worksheet.write_column("L3", np.maximum.accumulate(temp), percent_format)
     worksheet.write_column("M3", np.minimum.accumulate(ayDailyReturn), percent_format)
-    #  计算衰落时间
-    down_time = [0]
-    for i in range(1, len(upper)):
-        if upper[i] > upper[i - 1]:
-            down_time.append(0)
-        else:
-            l = down_time[i - 1]
-            down_time.append(l + 1)
+    #  向量化衰落时间
+    if days > 0:
+        is_new_peak = np.empty(days, dtype=np.bool_)
+        is_new_peak[0] = True
+        if days > 1:
+            is_new_peak[1:] = upper[1:] > upper[:-1]
+        idx_arr = np.arange(days, dtype=np.int64)
+        last_peak_idx = np.maximum.accumulate(np.where(is_new_peak, idx_arr, 0))
+        down_time = idx_arr - last_peak_idx
+    else:
+        down_time = np.empty(0, dtype=np.int64)
     worksheet.write_column("N3", down_time, fund_data_format)
 
 
@@ -1594,20 +1550,24 @@ class WtBtAnalyst:
     def run_new(self, outFileName: str = ""):
         if len(self.__strategies__.keys()) == 0:
             raise Exception("strategies is empty")
+        if not _HAS_XLSXWRITER:
+            raise ImportError(
+                "xlsxwriter is required for Excel report export in WtBtAnalyst.run_new()."
+            )
 
         for sname in self.__strategies__:
             sInfo = self.__strategies__[sname]
             folder = sInfo["folder"]
             print("start PnL analyzing for strategy %s……" % (sname))
 
-            df_funds = pd.read_csv(folder + "funds.csv")
-            df_closes = pd.read_csv(folder + "closes.csv")
-            df_trades = pd.read_csv(folder + "trades.csv")
+            df_funds = pd.read_csv(os.path.join(folder, "funds.csv"))
+            df_closes = pd.read_csv(os.path.join(folder, "closes.csv"))
+            df_trades = pd.read_csv(os.path.join(folder, "trades.csv"))
 
             if len(outFileName) == 0:
                 outFileName = "Strategy[%s]_PnLAnalyzing_%s_%s.xlsx" % (
                     sname,
-                    df_funds["date"][0],
+                    df_funds["date"].iloc[0],
                     df_funds["date"].iloc[-1],
                 )
 
@@ -1645,13 +1605,17 @@ class WtBtAnalyst:
     def run(self, outFileName: str = ""):
         if len(self.__strategies__.keys()) == 0:
             raise Exception("strategies is empty")
+        if not _HAS_XLSXWRITER:
+            raise ImportError(
+                "xlsxwriter is required for Excel report export in WtBtAnalyst.run()."
+            )
 
         for sname in self.__strategies__:
             sInfo = self.__strategies__[sname]
             folder = sInfo["folder"]
             print("start PnL analyzing for strategy %s……" % (sname))
 
-            df_funds = pd.read_csv(folder + "funds.csv")
+            df_funds = pd.read_csv(os.path.join(folder, "funds.csv"))
             print("fund logs loaded……")
 
             init_capital = sInfo["cap"]
@@ -1661,7 +1625,7 @@ class WtBtAnalyst:
             if len(outFileName) == 0:
                 outFileName = "Strategy[%s]_PnLAnalyzing_%s_%s.xlsx" % (
                     sname,
-                    df_funds["date"][0],
+                    df_funds["date"].iloc[0],
                     df_funds["date"].iloc[-1],
                 )
             workbook = Workbook(outFileName)
@@ -1684,17 +1648,16 @@ class WtBtAnalyst:
             sInfo = self.__strategies__[sname]
             folder = sInfo["folder"]
 
-            df_funds = pd.read_csv(folder + "funds.csv")
+            df_funds = pd.read_csv(os.path.join(folder, "funds.csv"))
 
             init_capital = sInfo["cap"]
             annual_days = sInfo["atd"]
             rf = sInfo["rf"]
 
-            filename = folder + "summary.json"
+            filename = os.path.join(folder, "summary.json")
             sumObj = summary_analyze(
                 df_funds, capital=init_capital, rf=rf, period=annual_days
             )
             sumObj["name"] = sname
-            f = open(filename, "w")
-            f.write(json.dumps(sumObj, indent=4, ensure_ascii=True))
-            f.close()
+            with open(filename, "w", encoding="utf-8") as f:
+                f.write(json.dumps(sumObj, indent=4, ensure_ascii=True))
