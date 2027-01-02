@@ -163,11 +163,22 @@ def _utc_ns_to_local_datetime_index(ts_ns: np.ndarray, tz=None) -> pd.DatetimeIn
     if isinstance(target_tz, dt.timezone):
         offset = target_tz.utcoffset(None)
         offset_ns = int(offset.total_seconds()) * 1_000_000_000 if offset else 0
+        ts_arr = np.ascontiguousarray(ts_ns, dtype=np.int64)
         if offset_ns == 0:
-            return pd.DatetimeIndex(ts_ns.view("datetime64[ns]"))
-        return pd.DatetimeIndex((ts_ns + offset_ns).view("datetime64[ns]"))
+            return pd.DatetimeIndex(ts_arr.view("datetime64[ns]"))
+        inat = np.iinfo(np.int64).min
+        valid = ts_arr != inat
+        if valid.all():
+            return pd.DatetimeIndex((ts_arr + offset_ns).view("datetime64[ns]"))
+        out = np.empty(ts_arr.shape[0], dtype="datetime64[ns]")
+        out[valid] = (ts_arr[valid] + offset_ns).view("datetime64[ns]")
+        out[~valid] = np.datetime64("NaT", "ns")
+        return pd.DatetimeIndex(out)
     return (
-        pd.DatetimeIndex(ts_ns.view("datetime64[ns]"), tz="UTC")
+        pd.DatetimeIndex(
+            np.ascontiguousarray(ts_ns, dtype=np.int64).view("datetime64[ns]"),
+            tz="UTC",
+        )
         .tz_convert(target_tz)
         .tz_localize(None)
     )
@@ -179,12 +190,19 @@ def _local_datetimes_to_utc_ns(dt_col, tz=None) -> np.ndarray:
     if dt_idx.tz is None:
         target_tz = _resolve_local_tz() if tz is None else tz
         try:
-            dt_idx = dt_idx.tz_localize(target_tz)
+            dt_idx = dt_idx.tz_localize(
+                target_tz, ambiguous="infer", nonexistent="shift_forward"
+            )
         except Exception:
             dt_idx = dt_idx.tz_localize(
                 target_tz, ambiguous=True, nonexistent="shift_forward"
             )
-    return dt_idx.tz_convert("UTC").tz_localize(None).asi8
+    return (
+        dt_idx.tz_convert("UTC")
+        .tz_localize(None)
+        .to_numpy(dtype="datetime64[ns]")
+        .view("int64")
+    )
 
 
 class Binance(_Base):
@@ -239,11 +257,11 @@ class Binance(_Base):
                 lengths: List[int] = []
                 for symbol in ticker_list:
                     ts_ns, vals = self._fetch_symbol_arrays_utc(
-                        symbol, deduplicate=False
+                        symbol, deduplicate=True
                     )
                     if ts_ns.size <= 1:
                         continue
-                    # Preserve master's iloc[:-1] before global deduplication
+                    # Preserve master's iloc[:-1] after per-symbol deduplication
                     ts_parts.append(ts_ns[:-1])
                     val_parts.append(vals[:-1])
                     symbols_kept.append(symbol)
@@ -578,6 +596,12 @@ class Binance(_Base):
                         _series_to_finite_f64(new_df["volume"]),
                     )
                 )
+                valid_ts = ts_ns != np.iinfo(np.int64).min
+                if not valid_ts.all():
+                    if not valid_ts.any():
+                        break
+                    ts_ns = ts_ns[valid_ts]
+                    vals = vals[valid_ts]
 
             if ts_ns.size == 0:
                 break

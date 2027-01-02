@@ -498,45 +498,88 @@ def test_klines_to_arrays_invalid_timestamps_filter_ohlcv_synchronously():
 
 
 def test_get_binance_bars_local_time_and_override_pagination_no_double_offset(
-    monkeypatch,
+    monkeypatch, tmp_path
 ):
     import os
     import time
 
-    b = Binance("binance", "2021-01-01", "2021-01-01", "1m")
     start_ms = 1609459200000  # 2021-01-01 00:00:00 UTC
-    b.start_time = str(start_ms)
-    b.end_time = str(start_ms + 4 * 60_000)
-    b.interval = "1m"
-    b.limit = 3
-
-    page1 = _make_klines(start_ms, 3, 60_000)
-    page2 = _make_klines(start_ms + 3 * 60_000, 2, 60_000)
 
     def fake_get(url, params=None):
         resp = MagicMock()
         st = int(params["startTime"])
-        resp.json.return_value = page1 if st == start_ms else page2
+        count = 3 if st == start_ms else 2
+        resp.json.return_value = _make_klines(st, count, 60_000)
         return resp
+
+    class OverriddenBinance(Binance):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.bars_calls = 0
+
+        def get_binance_bars(self, last_datetime, symbol):
+            self.bars_calls += 1
+            return super().get_binance_bars(last_datetime, symbol)
 
     old_tz = os.environ.get("TZ")
     try:
         monkeypatch.setenv("TZ", "America/New_York")
         if hasattr(time, "tzset"):
             time.tzset()
+        b = OverriddenBinance("binance", "2021-01-01", "2021-01-02", "1m")
+        b.start_time = str(start_ms)
+        b.end_time = str(start_ms + 4 * 60_000)
+        b.interval = "1m"
+        b.limit = 3
         with patch("meta.data_processors.binance.requests.get", side_effect=fake_get):
             bars = b.get_binance_bars(str(start_ms), "BTCUSDT")
             assert bars is not None
             # 2021-01-01 00:00:00 UTC in America/New_York (EST) is 2020-12-31 19:00:00
             assert bars["datetime"].iloc[0] == pd.Timestamp("2020-12-31 19:00:00")
+            assert b.bars_calls == 1
 
-            # Force override fallback path in _fetch_symbol_arrays_utc
+            # Override fallback path in _fetch_symbol_arrays_utc (must paginate across 2 pages)
             ts_ns, _ = b._fetch_symbol_arrays_utc("BTCUSDT", deduplicate=True)
+            assert b.bars_calls == 3
             np.testing.assert_array_equal(
                 ts_ns,
                 np.array([start_ms + i * 60_000 for i in range(5)], dtype=np.int64)
                 * 1_000_000,
             )
+
+            # download_data via overridden get_binance_bars paginates & drops final bar without double-offset
+            b_for_dl = OverriddenBinance("binance", "2021-01-01", "2021-01-02", "6h")
+            dl_start_ms = int(b_for_dl.stringify_dates(dt.datetime(2021, 1, 1)))
+            step_6h_ms = 6 * 3600 * 1000
+
+            def fake_get_6h(url, params=None):
+                resp = MagicMock()
+                st = int(params["startTime"])
+                count = 2 if st <= dl_start_ms + 2 * step_6h_ms else 1
+                resp.json.return_value = _make_klines(st, count, step_6h_ms)
+                return resp
+
+            out_csv = str(tmp_path / "override.csv")
+            with patch(
+                "meta.data_processors.binance.requests.get", side_effect=fake_get_6h
+            ):
+                b_for_dl.download_data(["BTCUSDT"], save_path=out_csv)
+            assert b_for_dl.bars_calls == 3
+            assert len(b_for_dl.dataframe) == 4
+            expected_local = (
+                pd.DatetimeIndex(
+                    np.array(
+                        [dl_start_ms + i * step_6h_ms for i in range(4)], dtype=np.int64
+                    )
+                    * 1_000_000,
+                    tz="UTC",
+                )
+                .tz_convert("America/New_York")
+                .tz_localize(None)
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .tolist()
+            )
+            assert b_for_dl.dataframe["time"].tolist() == expected_local
     finally:
         if old_tz is None:
             monkeypatch.delenv("TZ", raising=False)
@@ -651,3 +694,131 @@ def test_ticks_to_1s_ohlcva_arrays_sorts_intra_second_millisecond_order(tmp_path
     assert ohlcva[0, 2] == pytest.approx(101.0)  # low
     assert ohlcva[0, 3] == pytest.approx(103.0)  # close = latest ms
     assert ohlcva[0, 4] == pytest.approx(6.0)
+
+
+def test_local_datetimes_to_utc_ns_normalizes_us_and_handles_dst_fallback(monkeypatch):
+    import datetime as dt
+    import os
+    import time
+
+    from meta.data_processors.binance import (
+        _local_datetimes_to_utc_ns,
+        _utc_ns_to_local_datetime_index,
+    )
+
+    # 1) Non-nanosecond datetime64[us] must normalize to nanoseconds (not microseconds)
+    dt_us = pd.date_range("2021-01-01", periods=2, freq="1min", unit="us")
+    ns_from_us = _local_datetimes_to_utc_ns(dt_us, tz=dt.timezone.utc)
+    expected_ns = np.array(
+        [1609459200_000_000_000, 1609459260_000_000_000], dtype=np.int64
+    )
+    np.testing.assert_array_equal(ns_from_us, expected_ns)
+
+    # 2) DST fall-back round-trip (America/New_York 2021-11-07 04:00Z..07:00Z)
+    dst_utc_ns = np.array(
+        [
+            int(pd.Timestamp("2021-11-07 04:00:00", tz="UTC").value),
+            int(pd.Timestamp("2021-11-07 05:00:00", tz="UTC").value),
+            int(pd.Timestamp("2021-11-07 06:00:00", tz="UTC").value),
+            int(pd.Timestamp("2021-11-07 07:00:00", tz="UTC").value),
+        ],
+        dtype=np.int64,
+    )
+    ny_tz = _resolve_local_tz_for_test("America/New_York")
+    local_idx = _utc_ns_to_local_datetime_index(dst_utc_ns, tz=ny_tz)
+    roundtrip_ns = _local_datetimes_to_utc_ns(local_idx, tz=ny_tz)
+    np.testing.assert_array_equal(roundtrip_ns, dst_utc_ns)
+
+    # Isolated ambiguous timestamp falls back cleanly to ambiguous=True
+    isolated_ambig = pd.DatetimeIndex([pd.Timestamp("2021-11-07 01:30:00")])
+    fallback_ns = _local_datetimes_to_utc_ns(isolated_ambig, tz=ny_tz)
+    assert fallback_ns.shape == (1,)
+    assert fallback_ns[0] == int(pd.Timestamp("2021-11-07 05:30:00", tz="UTC").value)
+
+    # 3) Fixed-offset _utc_ns_to_local_datetime_index preserves NaT without underflow
+    inat = np.iinfo(np.int64).min
+    ts_with_nat = np.array([1609459200_000_000_000, inat], dtype=np.int64)
+    est_fixed = dt.timezone(dt.timedelta(hours=-5))
+    idx_fixed = _utc_ns_to_local_datetime_index(ts_with_nat, tz=est_fixed)
+    assert idx_fixed[0] == pd.Timestamp("2020-12-31 19:00:00")
+    assert pd.isna(idx_fixed[1])
+
+    # 4) Override fallback in _fetch_symbol_arrays_utc filters out NaT without iNaT overflow
+    b_sub = Binance("binance", "2021-01-01", "2021-01-01", "1m")
+    start_ms = 1609459200000
+    b_sub.start_time = str(start_ms)
+    b_sub.end_time = str(start_ms + 2 * 60_000)
+    b_sub.interval = "1m"
+    b_sub.limit = 10
+
+    def _fake_override_bars(last_dt, symbol):
+        return pd.DataFrame(
+            {
+                "datetime": pd.DatetimeIndex(
+                    [
+                        pd.Timestamp("2021-01-01 00:00:00"),
+                        pd.NaT,
+                        pd.Timestamp("2021-01-01 00:01:00"),
+                    ]
+                ),
+                "open": [100.0, 999.0, 101.0],
+                "high": [100.0, 999.0, 101.0],
+                "low": [100.0, 999.0, 101.0],
+                "close": [100.0, 999.0, 101.0],
+                "adjusted_close": [100.0, 999.0, 101.0],
+                "volume": [1.0, 999.0, 2.0],
+            }
+        )
+
+    b_sub.get_binance_bars = _fake_override_bars
+    ts_ns, vals = b_sub._fetch_symbol_arrays_utc("BTCUSDT", deduplicate=True)
+    assert ts_ns.shape == (2,)
+    assert np.all(ts_ns != inat)
+    np.testing.assert_allclose(vals[:, 3], [100.0, 101.0])
+
+
+def _resolve_local_tz_for_test(tz_name: str):
+    from meta.data_processors.binance import _dateutil_tz, pytz
+
+    if pytz is not None:
+        return pytz.timezone(tz_name)
+    if _dateutil_tz is not None:
+        return _dateutil_tz.gettz(tz_name)
+    raise RuntimeError("No timezone backend available")
+
+
+def test_download_data_fast_path_deduplicates_before_iloc_minus_one(tmp_path):
+    b = Binance("binance", "2021-01-01", "2021-01-01", "1m")
+    start_ms = 1609459200000
+    b.start_time = str(start_ms)
+    b.end_time = str(start_ms + 10 * 60_000)
+    b.interval = "1m"
+    b.limit = 1000
+
+    # Case 1: duplicate final timestamp [t0, t1, t2, t2] -> dedup to 3 bars, drop t2 -> 2 rows
+    k0 = _make_klines(start_ms, 1)[0]
+    k0[4] = "100.0"
+    k1 = _make_klines(start_ms + 60_000, 1)[0]
+    k1[4] = "101.0"
+    k2a = _make_klines(start_ms + 2 * 60_000, 1)[0]
+    k2a[4] = "102.0"
+    k2b = _make_klines(start_ms + 2 * 60_000, 1)[0]
+    k2b[4] = "222.0"
+
+    # Case 2: single unique duplicated timestamp [t0, t0] -> dedup to 1 bar, iloc[:-1] -> 0 rows
+    s0a = _make_klines(start_ms + 5 * 60_000, 1)[0]
+    s0b = _make_klines(start_ms + 5 * 60_000, 1)[0]
+
+    def fake_get(url, params=None):
+        resp = MagicMock()
+        resp.json.return_value = (
+            [k0, k1, k2a, k2b] if params["symbol"] == "BTCUSDT" else [s0a, s0b]
+        )
+        return resp
+
+    with patch("meta.data_processors.binance.requests.get", side_effect=fake_get):
+        b.download_data(["BTCUSDT", "SINGLEUSDT"], save_path=str(tmp_path / "out.csv"))
+
+    assert len(b.dataframe) == 2
+    assert b.dataframe["tic"].tolist() == ["BTCUSDT", "BTCUSDT"]
+    np.testing.assert_allclose(b.dataframe["close"].to_numpy(), [100.0, 101.0])
