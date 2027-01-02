@@ -33,7 +33,7 @@ For the next-generation **AI-native modular trading infrastructure** and product
 - [Our Goals](#our-goals)
 - [Design Principles](#design-principles)
 - [Overview](#overview)
-- [Plug-and-Play](#plug-and-play)
+- [Plug-and-Play](#plug-and-play-pnp)
 - [Training-Testing-Trading](#training-testing-trading-pipeline)
 - [Our Vision](#our-vision)
 
