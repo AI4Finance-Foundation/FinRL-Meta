@@ -338,3 +338,72 @@ def test_wtbt_analyst_run_simple_end_to_end(tmp_path):
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload["name"] == "demo_strat"
     assert payload["days"] == 30
+
+
+def test_nan_and_constant_return_regressions():
+    # 1. Constant returns must return NaN (not raise ZeroDivisionError)
+    c_const = wtbt.Calculate(
+        pd.Series([0.01, 0.01, 0.01]), mar=0.0, rf=0.02, period=240, trade=3
+    )
+    assert np.isnan(c_const.sharp_ratio())
+
+    c_sort = wtbt.Calculate(
+        pd.Series([-0.01, -0.01, 0.02]), mar=0.0, rf=0.02, period=240, trade=3
+    )
+    assert np.isnan(c_sort.sortion_ratio())
+
+    # Empty series sterling_a_ratio must return 0.0 without RuntimeWarning
+    c_empty = wtbt.Calculate(pd.Series([], dtype=float), 0, 0, 240, 0)
+    assert c_empty.sterling_a_ratio() == 0.0
+
+    # 2. NaN profits must not be misclassified as losses or poison totals
+    df_nan = pd.DataFrame(
+        {
+            "profit": [100.0, -50.0, np.nan],
+            "openbarno": [0, 10, 20],
+            "closebarno": [5, 15, 25],
+            "totalprofit": [100.0, 50.0, 50.0],
+        }
+    )
+    df_funds = pd.DataFrame({"fee": [10.0]})
+
+    s_map = dict(
+        zip(
+            wtbt.do_trading_analyze(df_nan, df_funds)["index"],
+            wtbt.do_trading_analyze(df_nan, df_funds)[0],
+        )
+    )
+    assert s_map["盈利交易次数"] == 1
+    assert s_map["亏损交易次数"] == 1
+    assert s_map["毛盈利"] == pytest.approx(100.0)
+    assert s_map["毛亏损"] == pytest.approx(-50.0)
+    assert s_map["交易净盈亏"] == pytest.approx(50.0)
+    assert s_map["账户净盈亏"] == pytest.approx(20.0)
+    assert s_map["单次平均盈亏"] == pytest.approx(25.0)
+    assert s_map["单笔最大亏损交易"] == pytest.approx(-50.0)
+
+    ext = wtbt.extreme_trading(df_nan)
+    assert ext["1 Std. Deviation of Avg. Trade"] == pytest.approx(
+        float(pd.Series([100.0, -50.0]).std(ddof=1)), rel=1e-12
+    )
+    assert ext["单笔净利 +1倍标准差"] == pytest.approx(
+        25.0 + float(pd.Series([100.0, -50.0]).std(ddof=1)), rel=1e-12
+    )
+
+    ap = wtbt.average_profit(df_nan)
+    assert ap["连续盈利次数"] == Counter({1: 1})
+    assert ap["连续亏损次数"] == Counter({1: 1})
+    assert ap["每个序列平均收益"].loc["1", 0] == pytest.approx(100.0)
+    assert ap["每个序列平均亏损"].loc["1", 0] == pytest.approx(-50.0)
+
+    # 3. One NaN day in dynbalance must skip NaN (not produce bogus sharpe_ratio=9999.0)
+    df_f = pd.DataFrame(
+        {
+            "date": [20220101, 20220102, 20220103, 20220104, 20220105],
+            "dynbalance": [10000.0, np.nan, 20000.0, -5000.0, 30000.0],
+        }
+    )
+    res_f = wtbt.summary_analyze(df_f, capital=5_000_000, rf=0.0, period=240)
+    assert np.isfinite(res_f["std"]) and res_f["std"] > 0.0
+    assert res_f["sharpe_ratio"] != 9999.0
+    assert np.isfinite(res_f["sharpe_ratio"])

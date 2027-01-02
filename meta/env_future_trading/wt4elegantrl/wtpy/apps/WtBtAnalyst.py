@@ -91,10 +91,13 @@ def _compute_fund_metrics(
         ayDailyReturn = np.where(ayPreBal != 0.0, ayBal / ayPreBal - 1.0, 0.0)
 
     ann_sqrt = math.sqrt(annual_days) if annual_days > 0.0 else 0.0
-    raw_std = float(np.std(ayDailyReturn, ddof=1)) * ann_sqrt if days > 1 else 0.0
+    finite_rets = ayDailyReturn[np.isfinite(ayDailyReturn)]
+    raw_std = (
+        float(np.std(finite_rets, ddof=1)) * ann_sqrt if finite_rets.size > 1 else 0.0
+    )
     delta = fmtNAN(raw_std, 0.0)
 
-    neg_rets = ayDailyReturn[ayDailyReturn < 0.0]
+    neg_rets = finite_rets[finite_rets < 0.0]
     raw_down_std = (
         float(np.std(neg_rets, ddof=1)) * ann_sqrt if neg_rets.size > 1 else 0.0
     )
@@ -111,8 +114,12 @@ def _compute_fund_metrics(
         riseup = np.where(
             running_min != 0.0, (ayNetVals - running_min) / running_min, 0.0
         )
-    mdd = float(np.max(np.abs(falldown))) if days > 0 else 0.0
-    mup = float(np.max(np.abs(riseup))) if days > 0 else 0.0
+    finite_fd = np.abs(falldown)
+    finite_fd = finite_fd[np.isfinite(finite_fd)]
+    finite_ru = np.abs(riseup)
+    finite_ru = finite_ru[np.isfinite(finite_ru)]
+    mdd = float(np.max(finite_fd)) if finite_fd.size > 0 else 0.0
+    mup = float(np.max(finite_ru)) if finite_ru.size > 0 else 0.0
 
     sortino = (ar - rf) / down_delta if down_delta != 0.0 else 0.0
     calmar = ar / mdd if mdd != 0.0 else 999999.0
@@ -158,7 +165,8 @@ class Calculate:
         self.daily_rf = (self.rf + 1) ** (1 / self.period) - 1
 
     def _ret_array(self) -> np.ndarray:
-        return np.asarray(self.ret, dtype=np.float64)
+        arr = np.asarray(self.ret, dtype=np.float64)
+        return arr[~np.isnan(arr)]
 
     # 潜在上行比率
     def calculate_upside_ratio(self):
@@ -168,25 +176,33 @@ class Calculate:
         if neg.size <= 1:
             return np.nan
         downside_std = float(np.std(neg, ddof=1))
-        if downside_std == 0.0:
+        if downside_std == 0.0 or math.isnan(downside_std):
             return np.nan
         return acess_return / downside_std
 
     # 夏普率
     def sharp_ratio(self):
         arr = self._ret_array()
-        expect_return = float(np.mean(arr)) if arr.size else np.nan
+        if arr.size == 0:
+            return np.nan
+        expect_return = float(np.mean(arr))
         std = float(np.std(arr, ddof=1)) if arr.size > 1 else np.nan
+        if std == 0.0 or math.isnan(std):
+            return np.nan
         return (expect_return - self.daily_rf) / std
 
     # 索提诺比率
     def sortion_ratio(self):
         arr = self._ret_array()
-        expect_return = float(np.mean(arr)) if arr.size else np.nan
+        if arr.size == 0:
+            return np.nan
+        expect_return = float(np.mean(arr))
         neg = arr[arr < 0.0]
         if neg.size <= 1:
             return np.nan
         downside_std = float(np.std(neg, ddof=1))
+        if downside_std == 0.0 or math.isnan(downside_std):
+            return np.nan
         return (expect_return - self.daily_rf) / downside_std
 
     def _drawdown_indices(self):
@@ -225,9 +241,11 @@ class Calculate:
     # 斯特林比率
     def sterling_a_ratio(self):
         arr = self._ret_array()
+        if arr.size == 0:
+            return 0.0
         average_drawdown = float(abs(np.mean(np.where(arr < 0.0, arr, 0.0))))
         annual_return = Calculate.get_annual_return(self)
-        if average_drawdown == 0.0:
+        if average_drawdown == 0.0 or math.isnan(average_drawdown):
             return 0.0
         return (annual_return - self.rf) / average_drawdown
 
@@ -289,9 +307,10 @@ def continue_trading_analysis(data, x_value) -> dict:
     连续交易分析
     """
     profits = np.asarray(data["profit"], dtype=np.float64)
-    n = profits.shape[0]
-    mean = float(np.mean(profits)) if n > 0 else 0.0
-    std = float(np.std(profits, ddof=1)) if n > 1 else 0.0
+    finite_profits = profits[~np.isnan(profits)]
+    n = finite_profits.shape[0]
+    mean = float(np.mean(finite_profits)) if n > 0 else 0.0
+    std = float(np.std(finite_profits, ddof=1)) if n > 1 else 0.0
     z_score = (x_value - mean) / std if std != 0.0 else 0.0
 
     win_starts, win_lens = _true_runs(profits > 0.0)
@@ -343,11 +362,13 @@ def extreme_trading(data, time_of_std=1):
     极端交易分析
     """
     profits = np.asarray(data["profit"], dtype=np.float64)
-    n = profits.shape[0]
-    std = float(np.std(profits, ddof=1)) if n > 1 else np.nan
+    finite_profits = profits[~np.isnan(profits)]
+    n = finite_profits.shape[0]
+    std = float(np.std(finite_profits, ddof=1)) if n > 1 else np.nan
     pos_mask = profits > 0.0
+    lose_mask = profits <= 0.0
     winamout = float(np.sum(profits[pos_mask]))
-    loseamount = float(np.sum(profits[~pos_mask]))
+    loseamount = float(np.sum(profits[lose_mask]))
     trdnetprofit = winamout + loseamount
     avgprof = trdnetprofit / n if n > 0 else 0.0
 
@@ -379,6 +400,7 @@ def average_profit(data):
     """
     profits = np.asarray(data["profit"], dtype=np.float64)
     win_mask = profits > 0.0
+    lose_mask = profits <= 0.0
 
     w_starts, w_lens = _true_runs(win_mask)
     if w_lens.size > 0:
@@ -395,9 +417,9 @@ def average_profit(data):
         number_win = Counter()
         win_ss = pd.DataFrame(columns=[0])
 
-    l_starts, l_lens = _true_runs(~win_mask)
+    l_starts, l_lens = _true_runs(lose_mask)
     if l_lens.size > 0:
-        l_sums = np.add.reduceat(np.where(~win_mask, profits, 0.0), l_starts)
+        l_sums = np.add.reduceat(np.where(lose_mask, profits, 0.0), l_starts)
         max_l = int(np.max(l_lens))
         l_cnt = np.bincount(l_lens, minlength=max_l + 1)
         l_tot = np.bincount(l_lens, weights=l_sums, minlength=max_l + 1)
@@ -669,7 +691,8 @@ def performance_summary(input_data, input_data1, capital=500000, rf=0.00, period
 def do_trading_analyze(df_closes, df_funds):
     profits = df_closes["profit"].to_numpy(dtype=np.float64, copy=False)
     win_mask = profits > 0.0
-    lose_mask = ~win_mask
+    lose_mask = profits <= 0.0
+    valid_times = int(np.count_nonzero(~np.isnan(profits)))
 
     open_bars = df_closes["openbarno"].to_numpy(dtype=np.float64, copy=False)
     close_bars = df_closes["closebarno"].to_numpy(dtype=np.float64, copy=False)
@@ -677,7 +700,7 @@ def do_trading_analyze(df_closes, df_funds):
 
     totaltimes = int(profits.shape[0])
     wintimes = int(np.count_nonzero(win_mask))
-    losetimes = totaltimes - wintimes
+    losetimes = int(np.count_nonzero(lose_mask))
 
     total_winbarcnts = float(np.sum(hold_bars[win_mask])) if wintimes > 0 else 0.0
     total_losebarcnts = float(np.sum(hold_bars[lose_mask])) if losetimes > 0 else 0.0
@@ -689,7 +712,7 @@ def do_trading_analyze(df_closes, df_funds):
     trdnetprofit = winamout + loseamount
     accnetprofit = trdnetprofit - total_fee
     winrate = (wintimes / totaltimes) if totaltimes > 0 else 0.0
-    avgprof = (trdnetprofit / totaltimes) if totaltimes > 0 else 0.0
+    avgprof = (trdnetprofit / valid_times) if valid_times > 0 else 0.0
     avgprof_win = (winamout / wintimes) if wintimes > 0 else 0.0
     avgprof_lose = (loseamount / losetimes) if losetimes > 0 else 0.0
     winloseratio = abs(avgprof_win / avgprof_lose) if avgprof_lose != 0 else "N/A"
@@ -747,7 +770,7 @@ def do_trading_analyze(df_closes, df_funds):
     summary["最大连续亏损次数"] = max_consecutive_loses
     summary["盈利交易的平均持仓K线根数"] = avg_bars_in_winner
     summary["亏损交易的平均持仓K线根数"] = avg_bars_in_loser
-    summary["账户净盈亏"] = 0 if totaltimes == 0 else accnetprofit / totaltimes
+    summary["账户净盈亏"] = 0 if valid_times == 0 else accnetprofit / valid_times
     summary["单笔最大盈利交易"] = largest_profit
     summary["单笔最大亏损交易"] = largest_loss
     summary["交易的平均持仓K线根数"] = avgtrd_hold_bar
