@@ -15,24 +15,79 @@ Usage:
     gen.make_chart(Chart.PORTFOLIO_VALUE)
 """
 
+from __future__ import annotations
+
 import json
 import math
 import os
 from enum import Enum
+from operator import itemgetter
 from typing import Optional
 
 import numpy as np
 import pandas as pd
-import plotly.colors
-import plotly.graph_objects as go
-import plotly.io as pio
-from plotly.subplots import make_subplots
+
+try:
+    import plotly.colors
+    import plotly.graph_objects as go
+    import plotly.io as pio
+    from plotly.subplots import make_subplots
+except ImportError:
+    plotly = None
+    go = None
+    pio = None
+    make_subplots = None
 
 from .envs.utils import compute_performance_stats
 from .envs.utils import get_logger
 from .envs.utils import rolling_sharpe
 
+_DEFAULT_ROLLING_SHARPE = rolling_sharpe
+
+_FALLBACK_PLOTLY_COLORS = (
+    "#636EFA",
+    "#EF553B",
+    "#00CC96",
+    "#AB63FA",
+    "#FFA15A",
+    "#19D3F3",
+    "#FF6692",
+    "#B6E880",
+    "#FF97FF",
+    "#FECB52",
+)
+_FALLBACK_BLUES = (
+    "rgb(247,251,255)",
+    "rgb(222,235,247)",
+    "rgb(198,219,239)",
+    "rgb(158,202,225)",
+    "rgb(107,174,214)",
+    "rgb(66,146,198)",
+    "rgb(33,113,181)",
+    "rgb(8,81,156)",
+    "rgb(8,48,107)",
+)
+_FALLBACK_REDS = (
+    "rgb(255,245,240)",
+    "rgb(254,224,210)",
+    "rgb(252,187,161)",
+    "rgb(252,146,114)",
+    "rgb(251,106,74)",
+    "rgb(239,59,44)",
+    "rgb(203,24,29)",
+    "rgb(165,15,21)",
+    "rgb(103,0,13)",
+)
+
 log = get_logger()
+
+
+def _require_plotly() -> None:
+    if go is None:
+        raise ModuleNotFoundError(
+            "plotly is required to render charts or HTML reports. "
+            "Install it with `pip install plotly`."
+        )
 
 
 class Chart(str, Enum):
@@ -77,9 +132,15 @@ class BacktestReportGenerator:
     via :meth:`generate_report`.
     """
 
-    colors = plotly.colors.qualitative.Plotly
-    blue_colors = plotly.colors.sequential.Blues
-    red_colors = plotly.colors.sequential.Reds
+    colors = (
+        plotly.colors.qualitative.Plotly
+        if plotly is not None
+        else _FALLBACK_PLOTLY_COLORS
+    )
+    blue_colors = (
+        plotly.colors.sequential.Blues if plotly is not None else _FALLBACK_BLUES
+    )
+    red_colors = plotly.colors.sequential.Reds if plotly is not None else _FALLBACK_REDS
 
     _CHART_HEIGHTS = {
         Chart.PORTFOLIO_VALUE: 500,
@@ -347,6 +408,7 @@ class BacktestReportGenerator:
             A ``plotly.graph_objects.Figure`` ready for ``.show()`` in Jupyter
             or any other Plotly rendering context.
         """
+        _require_plotly()
         builder_name = self._CHART_BUILDERS.get(chart)
         if builder_name is None:
             raise ValueError(f"Unknown chart type: {chart}")
@@ -379,6 +441,7 @@ class BacktestReportGenerator:
         """
         if output_path is None:
             output_path = os.path.join(self._summary_dir, "backtest_report.html")
+        _require_plotly()
 
         log.info("Generating report …")
         chart_divs = []
@@ -836,9 +899,11 @@ class BacktestReportGenerator:
         pctl_bins = np.linspace(0, 100, 21)
         pov_bw_full = pov_bins[1] - pov_bins[0]
         pctl_bw_full = pctl_bins[1] - pctl_bins[0]
+        pov_centers = (pov_bins[:-1] + pov_bins[1:]) / 2
+        pctl_centers = (pctl_bins[:-1] + pctl_bins[1:]) / 2
 
         trades_list = [
-            (bt[trades_key], bt["index"], bt["trace_name"])
+            (bt[trades_key], bt["rgb"], bt["trace_name"])
             for bt in self._backtests
             if not bt[trades_key].empty
         ]
@@ -853,27 +918,24 @@ class BacktestReportGenerator:
         pov_bw = pov_bw_full * 0.8 / n
         pctl_bw = pctl_bw_full * 0.8 / n
 
-        for j, (trades_df, bt_idx, trace_name) in enumerate(trades_list):
-            rgb = self._get_color_info(bt_idx)
+        for j, (trades_df, rgb, trace_name) in enumerate(trades_list):
             color = f"rgba({rgb[0]}, {rgb[1]}, {rgb[2]}, 0.7)"
             pov_offset = (j - (n - 1) / 2) * pov_bw
             pctl_offset = (j - (n - 1) / 2) * pctl_bw
-            notional = trades_df["notional"]
+            pov_hw, pctl_hw = self._compute_pov_histograms(
+                trades_df, pov_bins, pctl_bins
+            )
 
             # POV histogram (col 1 – carries the legend entry)
-            hw, be = np.histogram(
-                trades_df["pov"] * 100, bins=pov_bins, weights=notional
-            )
-            centers = (be[:-1] + be[1:]) / 2
             fig.add_trace(
                 go.Bar(
-                    x=centers + pov_offset,
-                    y=hw,
+                    x=pov_centers + pov_offset,
+                    y=pov_hw,
                     width=pov_bw,
                     name=trace_name,
                     marker_color=color,
                     legendgroup=trace_name,
-                    customdata=centers,
+                    customdata=pov_centers,
                     hovertemplate="POV=%{customdata:.1f}%<br>Notional=%{y:,.0f}"
                     "<extra>%{fullData.name}</extra>",
                 ),
@@ -882,20 +944,16 @@ class BacktestReportGenerator:
             )
 
             # Turnover-percentile histogram (col 2)
-            hw, be = np.histogram(
-                trades_df["turnover_percentile"], bins=pctl_bins, weights=notional
-            )
-            centers = (be[:-1] + be[1:]) / 2
             fig.add_trace(
                 go.Bar(
-                    x=centers + pctl_offset,
-                    y=hw,
+                    x=pctl_centers + pctl_offset,
+                    y=pctl_hw,
                     width=pctl_bw,
                     name=trace_name,
                     marker_color=color,
                     legendgroup=trace_name,
                     showlegend=False,
-                    customdata=centers,
+                    customdata=pctl_centers,
                     hovertemplate="Percentile=%{customdata:.0f}<br>Notional=%{y:,.0f}"
                     "<extra>%{fullData.name}</extra>",
                 ),
@@ -1011,45 +1069,65 @@ class BacktestReportGenerator:
             horizontal_spacing=0.08,
         )
 
+        # Pre-extract epoch x-arrays and style metadata once per backtest
+        prepared = []
+        for bt in self._backtests:
+            tc, ttc = self._train_test_colors(bt["rgb"])
+            epoch_stats = bt["epoch_stats"]
+            train_stats = epoch_stats.get("train", [])
+            test_stats = epoch_stats.get("test_blank", [])
+            prepared.append(
+                (
+                    bt["trace_name"],
+                    tc,
+                    ttc,
+                    [s["epoch"] for s in train_stats] if train_stats else [],
+                    train_stats,
+                    [s["epoch"] for s in test_stats] if test_stats else [],
+                    test_stats,
+                )
+            )
+
         for stat_idx, (stat_key, _, y_label) in enumerate(self._EPOCH_STAT_CONFIGS):
             row = stat_idx // 2 + 1
             col = stat_idx % 2 + 1
             show_legend = stat_idx == 0
 
-            for bt in self._backtests:
-                rgb = bt["rgb"]
-                epoch_stats = bt["epoch_stats"]
-
-                train_stats = epoch_stats.get("train", [])
+            for (
+                trace_name,
+                tc,
+                ttc,
+                train_x,
+                train_stats,
+                test_x,
+                test_stats,
+            ) in prepared:
                 if train_stats:
-                    tc = f"rgba({rgb[0]}, {rgb[1]}, {rgb[2]}, 0.7)"
                     fig.add_trace(
                         go.Scatter(
-                            x=[s["epoch"] for s in train_stats],
+                            x=train_x,
                             y=[s[stat_key] for s in train_stats],
                             mode="lines+markers",
-                            name=f"{bt['trace_name']} (Train)",
+                            name=f"{trace_name} (Train)",
                             line=dict(color=tc),
                             marker=dict(size=5),
-                            legendgroup=bt["trace_name"],
+                            legendgroup=trace_name,
                             showlegend=show_legend,
                         ),
                         row=row,
                         col=col,
                     )
 
-                test_stats = epoch_stats.get("test_blank", [])
                 if test_stats:
-                    ttc = f"rgb({rgb[0]}, {rgb[1]}, {rgb[2]})"
                     fig.add_trace(
                         go.Scatter(
-                            x=[s["epoch"] for s in test_stats],
+                            x=test_x,
                             y=[s[stat_key] for s in test_stats],
                             mode="lines+markers",
-                            name=f"{bt['trace_name']} (OOS)",
+                            name=f"{trace_name} (OOS)",
                             line=dict(color=ttc, dash="dash"),
                             marker=dict(size=5, symbol="diamond"),
-                            legendgroup=bt["trace_name"],
+                            legendgroup=trace_name,
                             showlegend=show_legend,
                         ),
                         row=row,
@@ -1071,16 +1149,16 @@ class BacktestReportGenerator:
         stat_key, title, y_label = self._EPOCH_STAT_CONFIGS[stat_index]
         fig = go.Figure()
         for bt in self._backtests:
-            rgb = bt["rgb"]
+            tc, ttc = self._train_test_colors(bt["rgb"])
             epoch_stats = bt["epoch_stats"]
 
             train_stats = epoch_stats.get("train", [])
             if train_stats:
-                tc = f"rgba({rgb[0]}, {rgb[1]}, {rgb[2]}, 0.7)"
+                train_x, train_y = self._extract_epoch_series(train_stats, stat_key)
                 fig.add_trace(
                     go.Scatter(
-                        x=[s["epoch"] for s in train_stats],
-                        y=[s[stat_key] for s in train_stats],
+                        x=train_x,
+                        y=train_y,
                         mode="lines+markers",
                         name=f"{bt['trace_name']} (Train)",
                         line=dict(color=tc),
@@ -1091,11 +1169,11 @@ class BacktestReportGenerator:
 
             test_stats = epoch_stats.get("test_blank", [])
             if test_stats:
-                ttc = f"rgb({rgb[0]}, {rgb[1]}, {rgb[2]})"
+                test_x, test_y = self._extract_epoch_series(test_stats, stat_key)
                 fig.add_trace(
                     go.Scatter(
-                        x=[s["epoch"] for s in test_stats],
-                        y=[s[stat_key] for s in test_stats],
+                        x=test_x,
+                        y=test_y,
                         mode="lines+markers",
                         name=f"{bt['trace_name']} (OOS)",
                         line=dict(color=ttc, dash="dash"),
@@ -1331,22 +1409,198 @@ class BacktestReportGenerator:
             )
 
     @staticmethod
+    def _compute_pov_histograms(
+        trades_df: pd.DataFrame, pov_bins: np.ndarray, pctl_bins: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute notional-weighted POV and turnover-percentile histograms."""
+        notional = trades_df["notional"].to_numpy(dtype=np.float64, copy=False)
+        pov_pct = trades_df["pov"].to_numpy(dtype=np.float64, copy=False) * 100.0
+        pctl = trades_df["turnover_percentile"].to_numpy(dtype=np.float64, copy=False)
+        pov_hw, _ = np.histogram(pov_pct, bins=pov_bins, weights=notional)
+        pctl_hw, _ = np.histogram(pctl, bins=pctl_bins, weights=notional)
+        return pov_hw, pctl_hw
+
+    @staticmethod
+    def _extract_epoch_series(
+        epoch_list: list[dict], stat_key: str
+    ) -> tuple[list, list]:
+        """Extract epoch x-coordinates and y-values for a single stat key."""
+        get_val = itemgetter("epoch", stat_key)
+        if not epoch_list:
+            return [], []
+        xs, ys = zip(*(get_val(s) for s in epoch_list))
+        return list(xs), list(ys)
+
+    @staticmethod
     def _daily_avg_pov(trades_df: pd.DataFrame) -> pd.DataFrame:
         """Compute daily notional-weighted average POV (%)."""
-        daily = (
-            trades_df.groupby("date")
-            .apply(
-                lambda x: (
-                    (x["pov"] * x["notional"]).sum() / x["notional"].sum() * 100
-                    if x["notional"].sum() > 0
-                    else 0
-                )
+        if trades_df.empty:
+            return pd.DataFrame(
+                {
+                    "date": pd.Series(dtype="datetime64[ns]"),
+                    "avg_pov": pd.Series(dtype=np.float64),
+                }
             )
-            .reset_index()
+
+        dates_s = trades_df["date"]
+        if pd.api.types.is_datetime64_any_dtype(dates_s):
+            parsed_dates = dates_s
+        else:
+            parsed_dates = pd.to_datetime(dates_s)
+
+        codes, uniques = pd.factorize(parsed_dates, sort=True)
+        if len(codes) > 0 and np.any(codes < 0):
+            valid_date = codes >= 0
+            codes = codes[valid_date]
+            notional_raw = trades_df["notional"].to_numpy(dtype=np.float64, copy=False)[
+                valid_date
+            ]
+            pov_raw = trades_df["pov"].to_numpy(dtype=np.float64, copy=False)[
+                valid_date
+            ]
+        else:
+            notional_raw = trades_df["notional"].to_numpy(dtype=np.float64, copy=False)
+            pov_raw = trades_df["pov"].to_numpy(dtype=np.float64, copy=False)
+
+        n_days = len(uniques)
+        weighted = pov_raw * notional_raw
+        valid_w = ~np.isnan(weighted)
+        valid_n = ~np.isnan(notional_raw)
+
+        sum_w = np.bincount(codes[valid_w], weights=weighted[valid_w], minlength=n_days)
+        sum_n = np.bincount(
+            codes[valid_n], weights=notional_raw[valid_n], minlength=n_days
         )
-        daily.columns = ["date", "avg_pov"]
-        daily["date"] = pd.to_datetime(daily["date"])
-        return daily
+        with np.errstate(divide="ignore", invalid="ignore"):
+            avg_pov = np.where(sum_n > 0.0, sum_w / sum_n * 100.0, 0.0)
+
+        unique_dates = (
+            uniques
+            if isinstance(uniques, pd.DatetimeIndex)
+            else pd.to_datetime(uniques)
+        )
+        return pd.DataFrame({"date": unique_dates, "avg_pov": avg_pov})
+
+    @staticmethod
+    def _fast_rolling_sharpe(
+        returns, window: int = 252, min_periods: int = 180
+    ) -> pd.Series:
+        """Vectorized rolling annualized Sharpe ratio matching envs.utils.rolling_sharpe."""
+        s = (
+            returns
+            if isinstance(returns, pd.Series)
+            else pd.Series(returns, dtype=float)
+        )
+        if rolling_sharpe is not _DEFAULT_ROLLING_SHARPE:
+            return rolling_sharpe(s, window=window, min_periods=min_periods)
+        r = s.rolling(window=window, min_periods=min_periods)
+        mean = r.mean().to_numpy(dtype=np.float64, copy=False)
+        std = r.std().to_numpy(dtype=np.float64, copy=False)
+        scale = 252.0 / (252.0**0.5)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out = np.where(std != 0.0, mean * scale / std, 0.0)
+        return pd.Series(out, index=s.index)
+
+    @staticmethod
+    def _compute_drawdown(portfolio_value: pd.Series) -> np.ndarray:
+        """Vectorized expanding drawdown (%) matching pandas expanding().max()."""
+        arr = portfolio_value.to_numpy(dtype=np.float64, copy=False)
+        if len(arr) == 0:
+            return np.empty(0, dtype=np.float64)
+        rolling_max = (
+            np.fmax.accumulate(arr)
+            if np.isnan(arr).any()
+            else np.maximum.accumulate(arr)
+        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return (arr - rolling_max) / rolling_max * 100.0
+
+    @classmethod
+    def _align_train_test_rolling_sharpe(
+        cls,
+        train_dates: np.ndarray,
+        train_ret: np.ndarray,
+        train_bench_ret: np.ndarray,
+        test_dates: np.ndarray,
+        test_ret: np.ndarray,
+        test_bench_ret: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute train/test rolling Sharpe ratios without full-DataFrame concat/sort."""
+        n_train = len(train_ret)
+        n_test = len(test_ret)
+        if n_train == 0 and n_test == 0:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty, empty, empty
+        if n_train == 0:
+            is_test_sorted = n_test <= 1 or bool(
+                np.all(test_dates[:-1] <= test_dates[1:])
+            )
+            if is_test_sorted:
+                te_r = test_ret
+                te_b = test_bench_ret
+            else:
+                order = np.argsort(test_dates, kind="mergesort")
+                te_r = test_ret[order]
+                te_b = test_bench_ret[order]
+            return (
+                np.empty(0, dtype=np.float64),
+                np.asarray(cls._fast_rolling_sharpe(te_r), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                np.asarray(cls._fast_rolling_sharpe(te_b), dtype=np.float64),
+            )
+        if n_test == 0:
+            is_train_sorted = n_train <= 1 or bool(
+                np.all(train_dates[:-1] <= train_dates[1:])
+            )
+            if is_train_sorted:
+                tr_r = train_ret
+                tr_b = train_bench_ret
+            else:
+                order = np.argsort(train_dates, kind="mergesort")
+                tr_r = train_ret[order]
+                tr_b = train_bench_ret[order]
+            return (
+                np.asarray(cls._fast_rolling_sharpe(tr_r), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                np.asarray(cls._fast_rolling_sharpe(tr_b), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+            )
+
+        is_train_sorted = n_train <= 1 or bool(
+            np.all(train_dates[:-1] <= train_dates[1:])
+        )
+        is_test_sorted = n_test <= 1 or bool(np.all(test_dates[:-1] <= test_dates[1:]))
+        if is_train_sorted and is_test_sorted and train_dates[-1] <= test_dates[0]:
+            comb_ret = np.concatenate((train_ret, test_ret))
+            comb_bench = np.concatenate((train_bench_ret, test_bench_ret))
+            rs_ret = np.asarray(cls._fast_rolling_sharpe(comb_ret), dtype=np.float64)
+            rs_bench = np.asarray(
+                cls._fast_rolling_sharpe(comb_bench), dtype=np.float64
+            )
+            return (
+                rs_ret[:n_train],
+                rs_ret[n_train:],
+                rs_bench[:n_train],
+                rs_bench[n_train:],
+            )
+
+        comb_dates = np.concatenate((train_dates, test_dates))
+        comb_ret = np.concatenate((train_ret, test_ret))
+        comb_bench = np.concatenate((train_bench_ret, test_bench_ret))
+        order = np.argsort(comb_dates, kind="mergesort")
+        rs_ret_sorted = np.asarray(
+            cls._fast_rolling_sharpe(comb_ret[order]), dtype=np.float64
+        )
+        rs_bench_sorted = np.asarray(
+            cls._fast_rolling_sharpe(comb_bench[order]), dtype=np.float64
+        )
+        is_train_mask = order < n_train
+        return (
+            rs_ret_sorted[is_train_mask],
+            rs_ret_sorted[~is_train_mask],
+            rs_bench_sorted[is_train_mask],
+            rs_bench_sorted[~is_train_mask],
+        )
 
     @staticmethod
     def _wrap_html(chart_divs: list[str]) -> str:
@@ -1403,10 +1657,9 @@ class BacktestReportGenerator:
 
         if not df_test.empty:
             test_start_date = df_test["date"].min()
-            df_test_blank = df_test_blank[
-                df_test_blank["date"] >= test_start_date
-            ].copy()
-            df_test_blank.reset_index(drop=True, inplace=True)
+            blank_mask = df_test_blank["date"] >= test_start_date
+            if not blank_mask.all():
+                df_test_blank = df_test_blank.loc[blank_mask].reset_index(drop=True)
 
         # --- Process Train and Test data ---
         df_train["cumulative_cost"] = df_train["cost"].cumsum()
@@ -1420,28 +1673,22 @@ class BacktestReportGenerator:
         df_train["benchmark_daily_return"] = df_train["benchmark_value"].pct_change()
         df_test["benchmark_daily_return"] = df_test["benchmark_value"].pct_change()
 
-        for df in [df_train, df_test]:
-            rolling_max = df["portfolio_value"].expanding(min_periods=1).max()
-            df["drawdown"] = (df["portfolio_value"] - rolling_max) / rolling_max * 100
+        df_train["drawdown"] = self._compute_drawdown(df_train["portfolio_value"])
+        df_test["drawdown"] = self._compute_drawdown(df_test["portfolio_value"])
 
-        df_combined = pd.concat([df_train, df_test], ignore_index=True)
-        df_combined = df_combined.sort_values("date").reset_index(drop=True)
-        df_combined["rolling_sharpe"] = rolling_sharpe(df_combined["daily_return"])
-        df_combined["benchmark_rolling_sharpe"] = rolling_sharpe(
-            df_combined["benchmark_daily_return"]
+        (
+            df_train["rolling_sharpe"],
+            df_test["rolling_sharpe"],
+            df_train["benchmark_rolling_sharpe"],
+            df_test["benchmark_rolling_sharpe"],
+        ) = self._align_train_test_rolling_sharpe(
+            df_train["date"].to_numpy(),
+            df_train["daily_return"].to_numpy(dtype=np.float64, copy=False),
+            df_train["benchmark_daily_return"].to_numpy(dtype=np.float64, copy=False),
+            df_test["date"].to_numpy(),
+            df_test["daily_return"].to_numpy(dtype=np.float64, copy=False),
+            df_test["benchmark_daily_return"].to_numpy(dtype=np.float64, copy=False),
         )
-
-        train_dates = set(df_train["date"])
-        train_mask = df_combined["date"].isin(train_dates)
-
-        df_train["rolling_sharpe"] = df_combined[train_mask]["rolling_sharpe"].values
-        df_test["rolling_sharpe"] = df_combined[~train_mask]["rolling_sharpe"].values
-        df_train["benchmark_rolling_sharpe"] = df_combined[train_mask][
-            "benchmark_rolling_sharpe"
-        ].values
-        df_test["benchmark_rolling_sharpe"] = df_combined[~train_mask][
-            "benchmark_rolling_sharpe"
-        ].values
 
         # --- Process Blank Slate data ---
         df_test_blank["cumulative_cost"] = df_test_blank["cost"].cumsum()
@@ -1449,20 +1696,14 @@ class BacktestReportGenerator:
         df_test_blank["benchmark_daily_return"] = df_test_blank[
             "benchmark_value"
         ].pct_change()
-
-        rolling_max_blank = (
-            df_test_blank["portfolio_value"].expanding(min_periods=1).max()
-        )
-        df_test_blank["drawdown"] = (
-            (df_test_blank["portfolio_value"] - rolling_max_blank)
-            / rolling_max_blank
-            * 100
+        df_test_blank["drawdown"] = self._compute_drawdown(
+            df_test_blank["portfolio_value"]
         )
 
-        df_test_blank["rolling_sharpe"] = rolling_sharpe(
+        df_test_blank["rolling_sharpe"] = self._fast_rolling_sharpe(
             df_test_blank["daily_return"], window=63, min_periods=21
         )
-        df_test_blank["benchmark_rolling_sharpe"] = rolling_sharpe(
+        df_test_blank["benchmark_rolling_sharpe"] = self._fast_rolling_sharpe(
             df_test_blank["benchmark_daily_return"], window=63, min_periods=21
         )
 
@@ -1542,42 +1783,35 @@ class BacktestReportGenerator:
         (i.e. they are perfectly correlated) are dropped so that trace names
         stay concise.
         """
-        candidate_keys = set(cls._KEY_PRIORITY)
-        present_keys = [k for k in candidate_keys if any(k in m for m in metadatas)]
-
-        varying: list[str] = []
-        for k in present_keys:
-            values = {str(m.get(k)) for m in metadatas}
-            if len(values) > 1:
-                varying.append(k)
-
-        if len(varying) <= 1:
-            return set(varying)
-
-        priority_map = {k: i for i, k in enumerate(cls._KEY_PRIORITY)}
-
-        def _partition(key: str) -> tuple:
-            """Map raw values to group indices so that two keys with the
-            same grouping produce the same tuple regardless of their
-            actual values."""
-            mapping: dict[str, int] = {}
-            result: list[int] = []
-            for m in metadatas:
-                v = str(m.get(key))
-                if v not in mapping:
-                    mapping[v] = len(mapping)
-                result.append(mapping[v])
-            return tuple(result)
+        if not metadatas:
+            return set()
 
         sig_to_keys: dict[tuple, list[str]] = {}
-        for k in varying:
-            sig_to_keys.setdefault(_partition(k), []).append(k)
+        varying_keys: list[str] = []
 
-        result: set[str] = set()
-        for keys in sig_to_keys.values():
-            best = min(keys, key=lambda k: priority_map.get(k, len(cls._KEY_PRIORITY)))
-            result.add(best)
-        return result
+        for key in cls._KEY_PRIORITY:
+            mapping: dict[str, int] = {}
+            partition: list[int] = []
+            for m in metadatas:
+                if key in m:
+                    v = str(m.get(key))
+                else:
+                    v = "None"
+                idx = mapping.get(v)
+                if idx is None:
+                    idx = len(mapping)
+                    mapping[v] = idx
+                partition.append(idx)
+            if len(mapping) > 1:
+                varying_keys.append(key)
+                sig_to_keys.setdefault(tuple(partition), []).append(key)
+
+        if len(varying_keys) <= 1:
+            return set(varying_keys)
+
+        # _KEY_PRIORITY is already iterated in priority order, so the first
+        # key recorded for each partition signature is the highest-priority one.
+        return {keys[0] for keys in sig_to_keys.values()}
 
     def _build_trace_name(self, metadata: dict, varying_keys: set[str]) -> str:
         """Build the legend trace name including only varying parameters."""
