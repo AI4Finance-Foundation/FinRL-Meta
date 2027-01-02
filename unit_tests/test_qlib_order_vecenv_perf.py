@@ -285,3 +285,199 @@ def test_worker_cleanup_on_invalid_init():
             [lambda: _DummyOrderEnv() for _ in range(2)],
             wait_num=5,
         )
+
+
+def test_wait_zero_timeout_polls_once_and_returns_all_ready():
+    workers = [
+        SubprocEnvWorker(lambda: _DummyOrderEnv(), share_memory=False) for _ in range(3)
+    ]
+    try:
+        # None ready yet -> timeout=0.0 returns [] immediately
+        assert SubprocEnvWorker.wait(workers, wait_num=1, timeout=0.0) == []
+
+        # Make workers 0 and 1 ready before calling wait(timeout=0.0) with wait_num=1
+        for w in workers[:2]:
+            w.reset(0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if workers[0].parent_remote.poll(0) and workers[1].parent_remote.poll(0):
+                break
+            time.sleep(0.005)
+
+        ready = SubprocEnvWorker.wait(workers, wait_num=1, timeout=0.0)
+        assert len(ready) == 2
+        assert set(ready) == {workers[0], workers[1]}
+        for w in ready:
+            w.get_reset_result()
+    finally:
+        for w in workers:
+            w.close()
+
+
+def test_seed_short_list_does_not_deadlock():
+    envs = SubprocVectorEnv([lambda: _DummyOrderEnv() for _ in range(4)])
+    try:
+        t0 = time.monotonic()
+        res = envs.seed([10, 20])
+        assert time.monotonic() - t0 < 2.0
+        assert res == [[10], [20]]
+    finally:
+        envs.close()
+
+
+def test_init_closes_spawned_workers_on_midway_failure():
+    from meta.env_execution_optimizing.order_execution_qlib.trade.vecenv import (
+        BaseVectorEnv,
+        EnvWorker,
+    )
+
+    created = []
+
+    class _TrackedWorker(EnvWorker):
+        def __init__(self, env_fn):
+            super().__init__(env_fn)
+            self.closed_called = 0
+            created.append(self)
+
+        def close_env(self):
+            self.closed_called += 1
+
+    call_idx = {"n": 0}
+
+    def _flaky_worker_fn(fn):
+        call_idx["n"] += 1
+        if call_idx["n"] == 3:
+            raise RuntimeError("boom on 3rd worker")
+        return _TrackedWorker(fn)
+
+    with pytest.raises(RuntimeError, match="boom on 3rd worker"):
+        BaseVectorEnv([lambda: _DummyOrderEnv() for _ in range(3)], _flaky_worker_fn)
+
+    assert len(created) == 2
+    assert all(w.closed_called == 1 and w.is_closed for w in created)
+
+
+def test_worker_tuple_obs_space_reset_and_single_close():
+    close_counts_subproc = mp.Array("i", 2, lock=False)
+    close_counts_shmem = mp.Array("i", 2, lock=False)
+
+    class _TupleObsEnv(gym.Env):
+        def __init__(self, idx, counter_arr, new_api=True):
+            self.idx = idx
+            self._counter_arr = counter_arr
+            self.new_api = new_api
+            self.observation_space = gym.spaces.Tuple(
+                (
+                    gym.spaces.Box(0.0, 1.0, shape=(2,), dtype=np.float32),
+                    gym.spaces.Box(0.0, 1.0, shape=(3,), dtype=np.float32),
+                )
+            )
+            self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,), dtype=np.float32)
+
+        def reset(self, sample=None):
+            obs = (
+                np.array([1.0, 2.0], dtype=np.float32),
+                np.array([3.0, 4.0, 5.0], dtype=np.float32),
+            )
+            if self.new_api:
+                return obs, {"info": 1}
+            return obs
+
+        def step(self, action):
+            obs = (
+                np.array([2.0, 3.0], dtype=np.float32),
+                np.array([4.0, 5.0, 6.0], dtype=np.float32),
+            )
+            if self.new_api:
+                return obs, 1.0, False, False, {}
+            return obs, 1.0, False, {}
+
+        def close(self):
+            self._counter_arr[self.idx] += 1
+
+    class _DummySampler:
+        def sample(self):
+            return 0
+
+        def reset(self):
+            pass
+
+    # 1) ShmemVectorEnv with Gym 0.26+ Tuple observation space
+    shmem = ShmemVectorEnv(
+        [
+            lambda: _TupleObsEnv(0, close_counts_shmem, new_api=True),
+            lambda: _TupleObsEnv(1, close_counts_shmem, new_api=True),
+        ],
+        sampler=_DummySampler(),
+    )
+    try:
+        obs_batch, _ = shmem.reset()
+        assert isinstance(obs_batch, tuple) and len(obs_batch) == 2
+        np.testing.assert_allclose(obs_batch[0], [[1.0, 2.0], [1.0, 2.0]])
+        np.testing.assert_allclose(obs_batch[1], [[3.0, 4.0, 5.0], [3.0, 4.0, 5.0]])
+        next_obs, rew, done, _ = shmem.step(np.zeros((2, 1), dtype=np.float32))
+        assert isinstance(next_obs, tuple) and len(next_obs) == 2
+        np.testing.assert_allclose(next_obs[0], [[2.0, 3.0], [2.0, 3.0]])
+        np.testing.assert_allclose(next_obs[1], [[4.0, 5.0, 6.0], [4.0, 5.0, 6.0]])
+    finally:
+        shmem.close()
+
+    # ShmemVectorEnv: 1 close for parent dummy space probe + 1 single close in child worker (not 3)
+    assert list(close_counts_shmem[:]) == [2, 2]
+
+    # 2) SubprocVectorEnv with Gym 0.26+ Tuple observation space closes worker env exactly once
+    subproc_tuple = SubprocVectorEnv(
+        [
+            lambda: _TupleObsEnv(0, close_counts_subproc, new_api=True),
+            lambda: _TupleObsEnv(1, close_counts_subproc, new_api=True),
+        ],
+        sampler=_DummySampler(),
+    )
+    try:
+        obs_batch, _ = subproc_tuple.reset()
+        assert isinstance(obs_batch, tuple) and len(obs_batch) == 2
+        np.testing.assert_allclose(obs_batch[0], [[1.0, 2.0], [1.0, 2.0]])
+        np.testing.assert_allclose(obs_batch[1], [[3.0, 4.0, 5.0], [3.0, 4.0, 5.0]])
+    finally:
+        subproc_tuple.close()
+
+    assert list(close_counts_subproc[:]) == [1, 1]
+
+    # 3) SubprocVectorEnv with old-Gym Tuple((Box, Dict)) must NOT unwrap (arr, dict)
+    class _TupleBoxDictEnv(gym.Env):
+        def __init__(self):
+            self.observation_space = gym.spaces.Tuple(
+                (
+                    gym.spaces.Box(0.0, 1.0, shape=(2,), dtype=np.float32),
+                    gym.spaces.Dict(
+                        {"a": gym.spaces.Box(0.0, 1.0, shape=(1,), dtype=np.float32)}
+                    ),
+                )
+            )
+            self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,), dtype=np.float32)
+
+        def reset(self, sample=None):
+            return (
+                np.array([1.0, 2.0], dtype=np.float32),
+                {"a": np.array([3.0], dtype=np.float32)},
+            )
+
+        def step(self, action):
+            return (
+                (
+                    np.array([1.0, 2.0], dtype=np.float32),
+                    {"a": np.array([3.0], dtype=np.float32)},
+                ),
+                0.0,
+                False,
+                {},
+            )
+
+    subproc = SubprocVectorEnv([lambda: _TupleBoxDictEnv()], sampler=_DummySampler())
+    try:
+        obs_batch, _ = subproc.reset()
+        assert isinstance(obs_batch, tuple) and len(obs_batch) == 2
+        np.testing.assert_allclose(obs_batch[0], [[1.0, 2.0]])
+        np.testing.assert_allclose(obs_batch[1]["a"], [[3.0]])
+    finally:
+        subproc.close()

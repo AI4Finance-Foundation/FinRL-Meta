@@ -163,6 +163,20 @@ def _copy_obs(obs: Any) -> Any:
     return copy.deepcopy(obs)
 
 
+def _stack_obs(obs_list: List[Any]) -> Any:
+    """Stack a list of observations, supporting Box arrays as well as Tuple/Dict spaces."""
+    if not obs_list:
+        return np.stack(obs_list)
+    first = obs_list[0]
+    if isinstance(first, np.ndarray):
+        return np.stack(obs_list)
+    if isinstance(first, tuple):
+        return tuple(_stack_obs([o[i] for o in obs_list]) for i in range(len(first)))
+    if isinstance(first, dict):
+        return {k: _stack_obs([o[k] for o in obs_list]) for k in first}
+    return np.stack(obs_list)
+
+
 def _worker(
     parent: connection.Connection,
     p: connection.Connection,
@@ -172,9 +186,9 @@ def _worker(
     """Subprocess event loop executing environment commands over a duplex pipe."""
     parent.close()
     env = env_fn_wrapper.data()
-    is_tuple_space = isinstance(
-        getattr(env, "observation_space", None), gym.spaces.Tuple
-    )
+    obs_space = getattr(env, "observation_space", None)
+    is_tuple_space = isinstance(obs_space, gym.spaces.Tuple)
+    env_closed = False
     try:
         while True:
             try:
@@ -195,12 +209,20 @@ def _worker(
             elif cmd == "reset":
                 reset_out = env.reset(data)
                 if (
-                    not is_tuple_space
-                    and isinstance(reset_out, tuple)
+                    isinstance(reset_out, tuple)
                     and len(reset_out) == 2
                     and isinstance(reset_out[1], dict)
                 ):
-                    obs = reset_out[0]
+                    if not is_tuple_space or (
+                        isinstance(reset_out[0], tuple)
+                        and (
+                            len(obs_space.spaces) != 2
+                            or not isinstance(obs_space.spaces[1], gym.spaces.Dict)
+                        )
+                    ):
+                        obs = reset_out[0]
+                    else:
+                        obs = reset_out
                 else:
                     obs = reset_out
                 if obs_bufs is not None:
@@ -208,6 +230,7 @@ def _worker(
                     obs = None
                 p.send(obs)
             elif cmd == "close":
+                env_closed = True
                 p.send(env.close())
                 break
             elif cmd == "render":
@@ -224,10 +247,11 @@ def _worker(
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            env.close()
-        except Exception:
-            pass
+        if not env_closed:
+            try:
+                env.close()
+            except Exception:
+                pass
         p.close()
 
 
@@ -297,12 +321,18 @@ class SubprocEnvWorker(EnvWorker):
         else:
             deadline = None
 
+        first_poll = True
         while remain_conns and len(ready_workers) < wait_num:
             wait_timeout: Optional[float] = None
             if deadline is not None:
-                wait_timeout = deadline - time.monotonic()
-                if wait_timeout <= 0.0:
-                    break
+                remaining = deadline - time.monotonic()
+                if first_poll:
+                    wait_timeout = max(0.0, remaining)
+                else:
+                    if remaining <= 0.0:
+                        break
+                    wait_timeout = remaining
+            first_poll = False
             new_ready = connection.wait(list(remain_conns), timeout=wait_timeout)
             if not new_ready:
                 break
@@ -310,8 +340,6 @@ class SubprocEnvWorker(EnvWorker):
                 if conn in remain_conns:
                     del remain_conns[conn]
                     ready_workers.append(conn_to_worker[conn])
-                    if len(ready_workers) >= wait_num:
-                        break
         return ready_workers
 
     def send_action(self, action: np.ndarray) -> None:
@@ -406,7 +434,8 @@ class BaseVectorEnv(gym.Env):
         self.sample_obs = None
 
         try:
-            self.workers = [worker_fn(fn) for fn in env_fns]
+            for fn in env_fns:
+                self.workers.append(worker_fn(fn))
             self.worker_class = type(self.workers[0])
             assert issubclass(self.worker_class, EnvWorker)
             assert all(isinstance(w, self.worker_class) for w in self.workers)
@@ -487,7 +516,7 @@ class BaseVectorEnv(gym.Env):
                 obs.append(this_obs)
 
         if len(obs) > 0:
-            obs = np.stack(obs)
+            obs = _stack_obs(obs)
 
         return obs, stop_id
 
@@ -551,7 +580,15 @@ class BaseVectorEnv(gym.Env):
                 obs, rew, done, info = worker.get_result()
                 info["env_id"] = env_id
                 result.append((obs, rew, done, info))
-        return list(map(np.stack, zip(*result)))
+        if not result:
+            return []
+        if isinstance(result[0][0], np.ndarray):
+            return list(map(np.stack, zip(*result)))
+        obs_stacked = _stack_obs([r[0] for r in result])
+        rew_stacked, done_stacked, info_stacked = map(
+            np.stack, zip(*((r[1], r[2], r[3]) for r in result))
+        )
+        return [obs_stacked, rew_stacked, done_stacked, info_stacked]
 
     def seed(
         self, seed: Optional[Union[int, List[int]]] = None
@@ -567,9 +604,11 @@ class BaseVectorEnv(gym.Env):
         else:
             seed_list = seed
         if all(hasattr(w, "parent_remote") for w in self.workers):
+            sent_workers: List[SubprocEnvWorker] = []
             for w, s in zip(self.workers, seed_list):
                 w.parent_remote.send(["seed", s])
-            return [w.parent_remote.recv() for w in self.workers]
+                sent_workers.append(w)
+            return [w.parent_remote.recv() for w in sent_workers]
         return [w.seed(s) for w, s in zip(self.workers, seed_list)]
 
     def render(self, **kwargs: Any) -> List[Any]:
