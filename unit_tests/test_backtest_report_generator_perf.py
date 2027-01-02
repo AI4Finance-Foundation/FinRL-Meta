@@ -264,6 +264,145 @@ def test_align_train_test_rolling_sharpe_chronological_and_overlapping():
     assert len(tr_bov) == 250
     assert len(te_bov) == 105
 
+    # Unsorted train_dates with sorted test_dates where boundary train[-1] <= test[0]
+    long_dates = pd.date_range("2020-01-01", periods=272, freq="B").to_numpy()
+    long_r = rng.normal(0.0005, 0.012, 272)
+    long_b = rng.normal(0.0003, 0.01, 272)
+    rev_tr = np.arange(251, -1, -1)
+    fwd_te = np.arange(252, 272)
+    tr_rev, te_rev, tr_brev, te_brev = (
+        BacktestReportGenerator._align_train_test_rolling_sharpe(
+            long_dates[rev_tr],
+            long_r[rev_tr],
+            long_b[rev_tr],
+            long_dates[fwd_te],
+            long_r[fwd_te],
+            long_b[fwd_te],
+        )
+    )
+    ref_long_r = orig_rolling_sharpe(pd.Series(long_r)).to_numpy()
+    ref_long_b = orig_rolling_sharpe(pd.Series(long_b)).to_numpy()
+    np.testing.assert_allclose(
+        tr_rev, ref_long_r[:252], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        te_rev, ref_long_r[252:], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        tr_brev, ref_long_b[:252], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        te_brev, ref_long_b[252:], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # Sorted train_dates with unsorted test_dates interleaving earlier date
+    tr_int, te_int, _, _ = BacktestReportGenerator._align_train_test_rolling_sharpe(
+        long_dates[1:253],
+        long_r[1:253],
+        long_b[1:253],
+        long_dates[[253, 254, 0]],
+        long_r[[253, 254, 0]],
+        long_b[[253, 254, 0]],
+    )
+    np.testing.assert_allclose(
+        tr_int, ref_long_r[1:253], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        te_int, ref_long_r[[0, 253, 254]], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # n_train == 0 with unsorted test_dates and n_test == 0 with unsorted train_dates
+    tr0, te0, trb0, teb0 = BacktestReportGenerator._align_train_test_rolling_sharpe(
+        np.empty(0, dtype=long_dates.dtype),
+        np.empty(0, dtype=np.float64),
+        np.empty(0, dtype=np.float64),
+        long_dates[rev_tr[:10]],
+        long_r[rev_tr[:10]],
+        long_b[rev_tr[:10]],
+    )
+    assert len(tr0) == 0 and len(trb0) == 0
+    np.testing.assert_allclose(
+        te0, ref_long_r[242:252], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        teb0, ref_long_b[242:252], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    tr1, te1, trb1, teb1 = BacktestReportGenerator._align_train_test_rolling_sharpe(
+        long_dates[rev_tr[:10]],
+        long_r[rev_tr[:10]],
+        long_b[rev_tr[:10]],
+        np.empty(0, dtype=long_dates.dtype),
+        np.empty(0, dtype=np.float64),
+        np.empty(0, dtype=np.float64),
+    )
+    assert len(te1) == 0 and len(teb1) == 0
+    np.testing.assert_allclose(
+        tr1, ref_long_r[242:252], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        trb1, ref_long_b[242:252], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # NaT in train_dates must bypass the zero-sort fast path and preserve chronological order
+    nat_long_dates = long_dates[:252].copy()
+    nat_long_dates[0] = np.datetime64("NaT")
+    tr_nat_l, te_nat_l, _, _ = BacktestReportGenerator._align_train_test_rolling_sharpe(
+        nat_long_dates,
+        long_r[:252],
+        long_b[:252],
+        long_dates[252:],
+        long_r[252:],
+        long_b[252:],
+    )
+    # NaT sorts to index 0; remaining 271 finite dates shift by 1
+    ref_nat_l = orig_rolling_sharpe(
+        pd.Series(np.concatenate(([np.nan], long_r)))
+    ).to_numpy()
+    np.testing.assert_allclose(
+        tr_nat_l, ref_nat_l[1:253], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        te_nat_l, ref_nat_l[253:], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # Monkeypatched rolling_sharpe wrapping orig_rolling_sharpe (expects pd.Series)
+    # and a custom monkeypatch returning a raw np.ndarray
+    def wrapped_rs(r, window=252, min_periods=180):
+        assert isinstance(r, pd.Series)
+        return orig_rolling_sharpe(r, window=window, min_periods=min_periods)
+
+    monkeypatch.setattr(brg_mod, "rolling_sharpe", wrapped_rs)
+    tr_m, te_m, _, _ = BacktestReportGenerator._align_train_test_rolling_sharpe(
+        long_dates[:252],
+        long_r[:252],
+        long_b[:252],
+        long_dates[252:],
+        long_r[252:],
+        long_b[252:],
+    )
+    np.testing.assert_allclose(
+        tr_m, ref_long_r[:252], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        te_m, ref_long_r[252:], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    monkeypatch.setattr(
+        brg_mod,
+        "rolling_sharpe",
+        lambda r, window=252, min_periods=180: np.zeros(len(r), dtype=np.float64),
+    )
+    tr_nd, te_nd, _, _ = BacktestReportGenerator._align_train_test_rolling_sharpe(
+        long_dates[:5],
+        long_r[:5],
+        long_b[:5],
+        long_dates[5:10],
+        long_r[5:10],
+        long_b[5:10],
+    )
+    assert np.all(tr_nd == 0.0) and np.all(te_nd == 0.0)
+
 
 def test_end_to_end_report_generator_offline(tmp_path):
     tr1, te1, bl1, ttr1, tte1, tbl1 = _write_backtest_csvs(tmp_path, "b1", seed=1)

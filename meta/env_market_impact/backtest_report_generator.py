@@ -1486,9 +1486,13 @@ class BacktestReportGenerator:
         returns, window: int = 252, min_periods: int = 180
     ) -> pd.Series:
         """Vectorized rolling annualized Sharpe ratio matching envs.utils.rolling_sharpe."""
+        s = (
+            returns
+            if isinstance(returns, pd.Series)
+            else pd.Series(returns, dtype=float)
+        )
         if rolling_sharpe is not _DEFAULT_ROLLING_SHARPE:
-            return rolling_sharpe(returns, window=window, min_periods=min_periods)
-        s = pd.Series(returns, dtype=float)
+            return rolling_sharpe(s, window=window, min_periods=min_periods)
         r = s.rolling(window=window, min_periods=min_periods)
         mean = r.mean().to_numpy(dtype=np.float64, copy=False)
         std = r.std().to_numpy(dtype=np.float64, copy=False)
@@ -1528,36 +1532,50 @@ class BacktestReportGenerator:
             empty = np.empty(0, dtype=np.float64)
             return empty, empty, empty, empty
         if n_train == 0:
+            is_test_sorted = n_test <= 1 or bool(
+                np.all(test_dates[:-1] <= test_dates[1:])
+            )
+            if is_test_sorted:
+                te_r = test_ret
+                te_b = test_bench_ret
+            else:
+                order = np.argsort(test_dates, kind="mergesort")
+                te_r = test_ret[order]
+                te_b = test_bench_ret[order]
             return (
                 np.empty(0, dtype=np.float64),
-                cls._fast_rolling_sharpe(test_ret).to_numpy(
-                    dtype=np.float64, copy=False
-                ),
+                np.asarray(cls._fast_rolling_sharpe(te_r), dtype=np.float64),
                 np.empty(0, dtype=np.float64),
-                cls._fast_rolling_sharpe(test_bench_ret).to_numpy(
-                    dtype=np.float64, copy=False
-                ),
+                np.asarray(cls._fast_rolling_sharpe(te_b), dtype=np.float64),
             )
         if n_test == 0:
+            is_train_sorted = n_train <= 1 or bool(
+                np.all(train_dates[:-1] <= train_dates[1:])
+            )
+            if is_train_sorted:
+                tr_r = train_ret
+                tr_b = train_bench_ret
+            else:
+                order = np.argsort(train_dates, kind="mergesort")
+                tr_r = train_ret[order]
+                tr_b = train_bench_ret[order]
             return (
-                cls._fast_rolling_sharpe(train_ret).to_numpy(
-                    dtype=np.float64, copy=False
-                ),
+                np.asarray(cls._fast_rolling_sharpe(tr_r), dtype=np.float64),
                 np.empty(0, dtype=np.float64),
-                cls._fast_rolling_sharpe(train_bench_ret).to_numpy(
-                    dtype=np.float64, copy=False
-                ),
+                np.asarray(cls._fast_rolling_sharpe(tr_b), dtype=np.float64),
                 np.empty(0, dtype=np.float64),
             )
 
-        if train_dates[-1] <= test_dates[0]:
+        is_train_sorted = n_train <= 1 or bool(
+            np.all(train_dates[:-1] <= train_dates[1:])
+        )
+        is_test_sorted = n_test <= 1 or bool(np.all(test_dates[:-1] <= test_dates[1:]))
+        if is_train_sorted and is_test_sorted and train_dates[-1] <= test_dates[0]:
             comb_ret = np.concatenate((train_ret, test_ret))
             comb_bench = np.concatenate((train_bench_ret, test_bench_ret))
-            rs_ret = cls._fast_rolling_sharpe(comb_ret).to_numpy(
-                dtype=np.float64, copy=False
-            )
-            rs_bench = cls._fast_rolling_sharpe(comb_bench).to_numpy(
-                dtype=np.float64, copy=False
+            rs_ret = np.asarray(cls._fast_rolling_sharpe(comb_ret), dtype=np.float64)
+            rs_bench = np.asarray(
+                cls._fast_rolling_sharpe(comb_bench), dtype=np.float64
             )
             return (
                 rs_ret[:n_train],
@@ -1570,18 +1588,18 @@ class BacktestReportGenerator:
         comb_ret = np.concatenate((train_ret, test_ret))
         comb_bench = np.concatenate((train_bench_ret, test_bench_ret))
         order = np.argsort(comb_dates, kind="mergesort")
-        rs_ret_sorted = cls._fast_rolling_sharpe(comb_ret[order]).to_numpy(
-            dtype=np.float64, copy=False
+        rs_ret_sorted = np.asarray(
+            cls._fast_rolling_sharpe(comb_ret[order]), dtype=np.float64
         )
-        rs_bench_sorted = cls._fast_rolling_sharpe(comb_bench[order]).to_numpy(
-            dtype=np.float64, copy=False
+        rs_bench_sorted = np.asarray(
+            cls._fast_rolling_sharpe(comb_bench[order]), dtype=np.float64
         )
-        is_train_sorted = order < n_train
+        is_train_mask = order < n_train
         return (
-            rs_ret_sorted[is_train_sorted],
-            rs_ret_sorted[~is_train_sorted],
-            rs_bench_sorted[is_train_sorted],
-            rs_bench_sorted[~is_train_sorted],
+            rs_ret_sorted[is_train_mask],
+            rs_ret_sorted[~is_train_mask],
+            rs_bench_sorted[is_train_mask],
+            rs_bench_sorted[~is_train_mask],
         )
 
     @staticmethod
