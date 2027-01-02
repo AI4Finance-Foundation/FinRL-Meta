@@ -4,11 +4,15 @@ from typing import List
 import numpy as np
 import pandas as pd
 import pytz
-import wrds
+
+try:
+    import wrds
+except ImportError:
+    wrds = None
 
 try:
     import pandas_market_calendars as tc
-except:
+except ImportError:
     print(
         "Cannot import pandas_market_calendars.",
         "If you are using python>=3.7, please install it.",
@@ -16,10 +20,60 @@ except:
     import trading_calendars as tc
 
     print("Use trading_calendars instead for wrds processor.")
+
+_NYSE_CALENDAR = None
+
+
+def _get_nyse_calendar():
+    global _NYSE_CALENDAR
+    if _NYSE_CALENDAR is None:
+        _NYSE_CALENDAR = tc.get_calendar("NYSE")
+    return _NYSE_CALENDAR
+
+
 # from basic_processor import _Base
 from meta.data_processors._base import _Base
 
-pd.options.mode.chained_assignment = None
+_NS_PER_DAY = 86_400_000_000_000
+_NS_1600 = 16 * 3600 * 1_000_000_000
+
+
+def _normalize_resample_freq(time_interval: str) -> str:
+    """Normalizes legacy pandas uppercase frequency aliases ('60S', '1H', '1T')
+    to pandas 2.2+/3.0-compatible lowercase equivalents ('60s', '1h', '1min').
+    """
+    if (
+        len(time_interval) >= 2
+        and time_interval[-1] == "S"
+        and time_interval[:-1].isdigit()
+    ):
+        return time_interval[:-1] + "s"
+    if (
+        len(time_interval) >= 2
+        and time_interval[-1] == "T"
+        and time_interval[:-1].isdigit()
+    ):
+        return time_interval[:-1] + "min"
+    if (
+        len(time_interval) >= 2
+        and time_interval[-1] == "H"
+        and time_interval[:-1].isdigit()
+    ):
+        return time_interval[:-1] + "h"
+    return time_interval
+
+
+def _parse_wrds_timestamps(dates: pd.Series, times_m: pd.Series) -> pd.Series:
+    """Vectorized timestamp parsing supporting both fractional and whole-second time_m."""
+    ts_str = dates.astype(str) + " " + times_m.astype(str)
+    try:
+        return pd.to_datetime(ts_str, format="%Y-%m-%d %H:%M:%S.%f")
+    except (ValueError, TypeError):
+        has_dot = ts_str.str.contains(".", regex=False)
+        if has_dot.all():
+            return pd.to_datetime(ts_str, format="%Y-%m-%d %H:%M:%S")
+        ts_normalized = ts_str.where(has_dot, ts_str + ".000000")
+        return pd.to_datetime(ts_normalized, format="%Y-%m-%d %H:%M:%S.%f")
 
 
 class Wrds(_Base):
@@ -36,6 +90,11 @@ class Wrds(_Base):
     ):
         super().__init__(data_source, start_date, end_date, time_interval, **kwargs)
         if "if_offline" in kwargs.keys() and not kwargs["if_offline"]:
+            if wrds is None:
+                raise ModuleNotFoundError(
+                    "wrds package is required when if_offline=False. "
+                    "Install it with `pip install wrds`."
+                )
             self.db = wrds.Connection()
 
     def download_data(
@@ -48,29 +107,23 @@ class Wrds(_Base):
         dates = self.get_trading_days(self.start_date, self.end_date)
         print("Trading days: ")
         print(dates)
-        first_time = True
-        empty = True
+        frames = []
         stock_set = tuple(ticker_list)
         for i in dates:
             x = self.data_fetch_wrds(i, stock_set, filter_shares, self.time_interval)
 
             if not x[1]:
-                empty = False
                 dataset = x[0]
                 dataset = self.preprocess_to_ohlcv(
                     dataset, time_interval=(str(self.time_interval) + "S")
                 )
                 print("Data for date: " + i + " finished")
-                if first_time:
-                    temp = dataset
-                    first_time = False
-                else:
-                    temp = pd.concat([temp, dataset])
+                frames.append(dataset)
                 if if_save_tempfile:
-                    temp.to_csv("./temp.csv")
-        if empty:
+                    pd.concat(frames, ignore_index=True).to_csv("./temp.csv")
+        if not frames:
             raise ValueError("Empty Data under input parameters!")
-        result = temp
+        result = pd.concat(frames, ignore_index=True)
         result = result.sort_values(by=["time", "tic"])
         result = result.reset_index(drop=True)
         self.dataframe = result
@@ -82,108 +135,108 @@ class Wrds(_Base):
         )
 
     def preprocess_to_ohlcv(self, df, time_interval="60S"):
-        df = df[["date", "time_m", "sym_root", "size", "price"]]
-        tic_list = np.unique(df["sym_root"].values)
-        final_df = None
-        first_time = True
-        for i in range(len(tic_list)):
-            tic = tic_list[i]
-            time_list = []
-            temp_df = df[df["sym_root"] == tic]
-            for i in range(temp_df.shape[0]):
-                date = temp_df["date"].iloc[i]
-                time_m = temp_df["time_m"].iloc[i]
-                time = str(date) + " " + str(time_m)
-                try:
-                    time = datetime.datetime.strptime(time, "%Y-%m-%d %H:%M:%S.%f")
-                except:
-                    time = datetime.datetime.strptime(time, "%Y-%m-%d %H:%M:%S")
-                time_list.append(time)
-            temp_df["time"] = time_list
-            temp_df = temp_df.set_index("time")
-            data_ohlc = temp_df["price"].resample(time_interval).ohlc()
-            data_v = temp_df["size"].resample(time_interval).agg({"size": "sum"})
-            volume = data_v["size"].values
-            data_ohlc["volume"] = volume
+        df = df[["date", "time_m", "sym_root", "size", "price"]].copy()
+        if df.empty:
+            return pd.DataFrame(
+                columns=["time", "open", "high", "low", "close", "volume", "tic"]
+            )
+
+        freq = _normalize_resample_freq(str(time_interval))
+        df["time"] = _parse_wrds_timestamps(df["date"], df["time_m"])
+        frames = []
+        for tic, temp_df in df.groupby("sym_root", sort=True):
+            temp_indexed = temp_df.set_index("time")
+            data_ohlc = temp_indexed["price"].resample(freq).ohlc()
+            data_ohlc["volume"] = temp_indexed["size"].resample(freq).sum()
             data_ohlc["tic"] = tic
-            if first_time:
-                final_df = data_ohlc.reset_index()
-                first_time = False
-            else:
-                final_df = final_df.append(data_ohlc.reset_index(), ignore_index=True)
-        return final_df
+            frames.append(data_ohlc.reset_index())
+        if not frames:
+            return pd.DataFrame(
+                columns=["time", "open", "high", "low", "close", "volume", "tic"]
+            )
+        return pd.concat(frames, ignore_index=True)
 
     def clean_data(self):
         df = self.dataframe[["time", "open", "high", "low", "close", "volume", "tic"]]
-        # remove 16:00 data
-        tic_list = np.unique(df["tic"].values)
-        ary = df.values
-        rows_1600 = []
-        for i in range(ary.shape[0]):
-            row = ary[i]
-            time = row[0]
-            if str(time)[-8:] == "16:00:00":
-                rows_1600.append(i)
+        if df.empty:
+            self.dataframe = df.reset_index(drop=True)
+            print("Data clean finished")
+            return
 
-        df = df.drop(rows_1600)
-        df = df.sort_values(by=["tic", "time"])
+        # remove 16:00:00 data without formatting every timestamp to Python strings
+        time_col = df["time"]
+        if time_col.dtype == np.dtype("datetime64[ns]"):
+            is_1600 = (time_col.array.asi8 % _NS_PER_DAY) == _NS_1600
+        else:
+            is_1600 = time_col.astype(str).str.endswith("16:00:00")
+        if is_1600.any():
+            df = df.loc[~is_1600]
+        if df.empty:
+            self.dataframe = df.reset_index(drop=True)
+            print("Data clean finished")
+            return
 
-        # check missing rows
-        tic_dic = {tic: [0, 0] for tic in tic_list}
-        ary = df.values
-        for i in range(ary.shape[0]):
-            row = ary[i]
-            volume = row[5]
-            tic = row[6]
-            if volume != 0:
-                tic_dic[tic][0] += 1
-            tic_dic[tic][1] += 1
-        constant = np.unique(df["time"].values).shape[0]
-        nan_tics = [tic for tic, value in tic_dic.items() if value[1] != constant]
-        # fill missing rows
-        normal_time = np.unique(df["time"].values)
+        time_codes, normal_time = pd.factorize(df["time"], sort=True)
+        tic_codes, tic_list = pd.factorize(df["tic"], sort=True)
+        n_times = len(normal_time)
+        n_tics = len(tic_list)
 
-        df2 = df.copy()
-        for tic in nan_tics:
-            tic_time = df[df["tic"] == tic]["time"].values
-            missing_time = [i for i in normal_time if i not in tic_time]
-            for time in missing_time:
-                temp_df = pd.DataFrame(
-                    [[time, np.nan, np.nan, np.nan, np.nan, 0, tic]],
-                    columns=[
-                        "time",
-                        "open",
-                        "high",
-                        "low",
-                        "close",
-                        "volume",
-                        "tic",
-                    ],
-                )
-                df2 = df2.append(temp_df, ignore_index=True)
+        # Scatter into a contiguous (N, T, 5) NumPy panel (missing slots have NaN OHLC, 0 volume)
+        ohlcv = np.full((n_tics, n_times, 5), np.nan, dtype=np.float64)
+        ohlcv[:, :, 4] = 0.0
+        vals = df[["open", "high", "low", "close", "volume"]].to_numpy(
+            dtype=np.float64, copy=False
+        )
+        ohlcv[tic_codes, time_codes] = vals
 
-        # fill nan data
-        df = df2.sort_values(by=["tic", "time"])
-        for i in range(df.shape[0]):
-            if float(df.iloc[i]["volume"]) == 0:
-                previous_close = df.iloc[i - 1]["close"]
-                if str(previous_close) == "nan":
-                    raise ValueError("Error nan price")
-                df.iloc[i, 1] = previous_close
-                df.iloc[i, 2] = previous_close
-                df.iloc[i, 3] = previous_close
-                df.iloc[i, 4] = previous_close
-        # check if nan
-        ary = df[["open", "high", "low", "close", "volume"]].values
-        assert np.isnan(np.min(ary)) == False
-        # final preprocess
-        df = df[["time", "open", "high", "low", "close", "volume", "tic"]]
-        df = df.reset_index(drop=True)
+        # Vectorized forward-fill with per-ticker leading backfill (0.0 if all missing)
+        missing = (
+            (ohlcv[:, :, 4] == 0.0)
+            | np.isnan(ohlcv[:, :, 4])
+            | np.isnan(ohlcv[:, :, 3])
+        )
+        if missing.any():
+            close = ohlcv[:, :, 3]
+            valid = ~missing
+            t_grid = np.broadcast_to(
+                np.arange(n_times, dtype=np.intp), (n_tics, n_times)
+            )
+            valid_idx = np.where(valid, t_grid, -1)
+            last_valid_idx = np.maximum.accumulate(valid_idx, axis=1)
+            has_valid = valid.any(axis=1)
+            first_valid_idx = np.argmax(valid, axis=1)
+            fill_idx = np.where(
+                last_valid_idx >= 0, last_valid_idx, first_valid_idx[:, None]
+            )
+            filled_close = close[np.arange(n_tics)[:, None], fill_idx]
+            if not np.all(has_valid):
+                filled_close[~has_valid, :] = 0.0
+
+            filled_missing = filled_close[missing]
+            ohlcv[:, :, 0][missing] = filled_missing
+            ohlcv[:, :, 1][missing] = filled_missing
+            ohlcv[:, :, 2][missing] = filled_missing
+            ohlcv[:, :, 3] = filled_close
+            ohlcv[:, :, 4][missing] = 0.0
+
+        flat_ohlcv = ohlcv.reshape(n_tics * n_times, 5)
+        df = pd.DataFrame(
+            {
+                "time": np.tile(normal_time, n_tics),
+                "open": flat_ohlcv[:, 0],
+                "high": flat_ohlcv[:, 1],
+                "low": flat_ohlcv[:, 2],
+                "close": flat_ohlcv[:, 3],
+                "volume": flat_ohlcv[:, 4],
+                "tic": np.repeat(tic_list, n_times),
+            }
+        )
+        assert np.isnan(np.min(flat_ohlcv)) == False
         print("Data clean finished")
         self.dataframe = df
 
     def get_trading_days(self, start, end):
-        nyse = tc.get_calendar("NYSE")
+        nyse = _get_nyse_calendar()
         # df = nyse.sessions_in_range(
         #     pd.Timestamp(start, tz=pytz.UTC), pd.Timestamp(end, tz=pytz.UTC)
         # )
