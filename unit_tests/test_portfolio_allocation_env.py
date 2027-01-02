@@ -498,3 +498,128 @@ def test_post_init_df_mutation_isolated_and_edge_cases(tmp_path):
             tech_indicator_list=["ind_0"],
             cwd=str(tmp_path),
         )
+
+
+def test_cov_permutation_unsorted_time_non_uniform_and_day_bounds(tmp_path):
+    dates = pd.date_range("2020-01-02", periods=2, freq="B")
+    # Distinct asymmetric-tagged symmetric cov matrices so wrong day/perm is immediately visible:
+    # Canonical alphabetical order is [AAPL, MSFT, NVDA].
+    # Day 0 original rows: [MSFT, NVDA, AAPL] -> perm=[2, 0, 1]
+    cov_d0_orig = np.array(
+        [[0.04, 0.01, 0.02], [0.01, 0.06, 0.03], [0.02, 0.03, 0.09]],
+        dtype=np.float64,
+    )
+    cov_d0_expected = cov_d0_orig[np.ix_([2, 0, 1], [2, 0, 1])]
+    # Day 1 original rows: [AAPL, MSFT, NVDA] -> already sorted
+    cov_d1_orig = np.array(
+        [[0.09, 0.02, 0.03], [0.02, 0.04, 0.01], [0.03, 0.01, 0.06]],
+        dtype=np.float64,
+    )
+
+    # 1. Reverse-chronological DataFrame (Day 1 rows first, then Day 0 rows)
+    df_rev = pd.DataFrame(
+        {
+            "time": [dates[1]] * 3 + [dates[0]] * 3,
+            "tic": ["AAPL", "MSFT", "NVDA", "MSFT", "NVDA", "AAPL"],
+            "close": [110.0, 220.0, 330.0, 200.0, 300.0, 100.0],
+            "ind_0": [11.0, 22.0, 33.0, 20.0, 30.0, 10.0],
+            "cov_list": [cov_d1_orig] * 3 + [cov_d0_orig] * 3,
+        }
+    )
+    env_rev = StockPortfolioEnv(
+        df=df_rev,
+        stock_dim=3,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=3,
+        tech_indicator_list=["ind_0"],
+        cwd=str(tmp_path),
+    )
+    s0, _ = env_rev.get_state_and_info_from_day(0)
+    s1, _ = env_rev.get_state_and_info_from_day(1)
+    np.testing.assert_allclose(s0[:3], cov_d0_expected)
+    np.testing.assert_allclose(s0[3], [10.0, 20.0, 30.0])
+    np.testing.assert_allclose(s1[:3], cov_d1_orig)
+    np.testing.assert_allclose(s1[3], [11.0, 22.0, 33.0])
+
+    # Out-of-range negative and positive day indices must raise IndexError
+    with pytest.raises(IndexError):
+        env_rev.get_state_and_info_from_day(-3)
+    with pytest.raises(IndexError):
+        env_rev.get_state_and_info_from_day(-4)
+    with pytest.raises(IndexError):
+        env_rev.get_state_and_info_from_day(2)
+
+    # 2. Time-sorted per day with descending tic order (as produced by
+    #    sort_values(["tic", "time"], ascending=[False, True])):
+    #    within each day, stable lexsort preserves [NVDA, MSFT, AAPL] -> perm=[2, 1, 0]
+    cov_d0_desc = cov_d0_orig[np.ix_([1, 0, 2], [1, 0, 2])]
+    cov_d1_desc = cov_d1_orig[np.ix_([2, 1, 0], [2, 1, 0])]
+    df_desc = pd.DataFrame(
+        {
+            "time": [dates[0], dates[1], dates[0], dates[1], dates[0], dates[1]],
+            "tic": ["NVDA", "NVDA", "MSFT", "MSFT", "AAPL", "AAPL"],
+            "close": [300.0, 330.0, 200.0, 220.0, 100.0, 110.0],
+            "ind_0": [30.0, 33.0, 20.0, 22.0, 10.0, 11.0],
+            "cov_list": [
+                cov_d0_desc,
+                cov_d1_desc,
+                cov_d0_desc,
+                cov_d1_desc,
+                cov_d0_desc,
+                cov_d1_desc,
+            ],
+        }
+    )
+    env_desc = StockPortfolioEnv(
+        df=df_desc,
+        stock_dim=3,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=3,
+        tech_indicator_list=["ind_0"],
+        cwd=str(tmp_path),
+    )
+    sd0, _ = env_desc.get_state_and_info_from_day(0)
+    sd1, _ = env_desc.get_state_and_info_from_day(1)
+    np.testing.assert_allclose(sd0[:3], cov_d0_expected)
+    np.testing.assert_allclose(sd1[:3], cov_d1_orig)
+
+    # 3. Non-uniform per-day ticker counts: Day 0 has M=3 unsorted, Day 1 has M=2 unsorted
+    cov_d1_m2_orig = np.array([[0.05, 0.01], [0.01, 0.08]], dtype=np.float64)
+    # Day 1 rows: [NVDA, AAPL] -> canonical [AAPL, NVDA] perm=[1, 0]
+    cov_d1_m2_expected = cov_d1_m2_orig[np.ix_([1, 0], [1, 0])]
+    df_non_unif = pd.DataFrame(
+        {
+            "time": [dates[1]] * 2 + [dates[0]] * 3,
+            "tic": ["NVDA", "AAPL", "MSFT", "NVDA", "AAPL"],
+            "close": [330.0, 110.0, 200.0, 300.0, 100.0],
+            "ind_0": [33.0, 11.0, 20.0, 30.0, 10.0],
+            "cov_list": [cov_d1_m2_orig] * 2 + [cov_d0_orig] * 3,
+        }
+    )
+    env_nu = StockPortfolioEnv(
+        df=df_non_unif,
+        stock_dim=3,
+        hmax=100,
+        initial_amount=1e6,
+        transaction_cost_pct=0.001,
+        reward_scaling=1e-4,
+        state_space=3,
+        action_space=3,
+        tech_indicator_list=["ind_0"],
+        cwd=str(tmp_path),
+    )
+    assert not env_nu._is_uniform_tics
+    snu0, _ = env_nu.get_state_and_info_from_day(0)
+    snu1, _ = env_nu.get_state_and_info_from_day(1)
+    np.testing.assert_allclose(snu0[:3], cov_d0_expected)
+    np.testing.assert_allclose(snu0[3], [10.0, 20.0, 30.0])
+    np.testing.assert_allclose(snu1[:2], cov_d1_m2_expected)
+    np.testing.assert_allclose(snu1[2], [11.0, 33.0])

@@ -199,15 +199,10 @@ class StockPortfolioEnv(gym.Env):
                 df_copy["time"] = converted_time
             self._sorted_df = df_copy.reset_index(drop=True)
             sorted_time_codes = time_codes
-            orig_offsets = None
         else:
             df_copy = self.df.copy()
             if converted_time is not None:
                 df_copy["time"] = converted_time
-            orig_counts = np.bincount(time_codes, minlength=n_days)
-            orig_offsets = np.empty(n_days + 1, dtype=np.int64)
-            orig_offsets[0] = 0
-            np.cumsum(orig_counts, out=orig_offsets[1:])
             order = np.lexsort((ranked_tics, time_codes))
             self._sorted_df = df_copy.iloc[order].reset_index(drop=True)
             sorted_time_codes = time_codes[order]
@@ -223,14 +218,22 @@ class StockPortfolioEnv(gym.Env):
         self._is_uniform_tics = bool(np.all(counts == cov_dim))
 
         if not already_aligned:
+            time_order = (
+                None if is_time_sorted else np.argsort(time_codes, kind="mergesort")
+            )
             day_cov_list = list(raw_day_covs)
             for d in range(n_days):
-                day_ranks = ranked_tics[orig_offsets[d] : orig_offsets[d + 1]]
-                if len(day_ranks) == cov_dim and not np.all(
-                    day_ranks[1:] >= day_ranks[:-1]
-                ):
+                lo = self._time_offsets[d]
+                hi = self._time_offsets[d + 1]
+                day_ranks = (
+                    ranked_tics[lo:hi]
+                    if is_time_sorted
+                    else ranked_tics[time_order[lo:hi]]
+                )
+                m = len(day_ranks)
+                if m > 1 and not np.all(day_ranks[1:] >= day_ranks[:-1]):
                     cov_mat = np.asarray(day_cov_list[d], dtype=np.float64)
-                    if cov_mat.ndim == 2 and cov_mat.shape == (cov_dim, cov_dim):
+                    if cov_mat.ndim == 2 and cov_mat.shape == (m, m):
                         perm = np.argsort(day_ranks, kind="mergesort")
                         day_cov_list[d] = cov_mat[np.ix_(perm, perm)]
             self._day_covs = np.empty(n_days, dtype=object)
@@ -366,6 +369,12 @@ class StockPortfolioEnv(gym.Env):
             day_idx = int(day)
             if day_idx < 0:
                 day_idx += len(self.sorted_times)
+            if day_idx < 0 or day_idx >= len(self.sorted_times):
+                raise IndexError(
+                    "Day index {} out of range for {} trading days.".format(
+                        day, len(self.sorted_times)
+                    )
+                )
         else:
             day_idx = self._time_index.get_loc(day)
         return self._get_state_and_info_from_index(day_idx)
