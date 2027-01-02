@@ -21,7 +21,12 @@ Typical usage
 
 import enum
 import hashlib
+import json
 import os
+import tempfile
+from typing import Dict
+from typing import List
+from typing import Tuple
 
 import numpy as np
 import pandas as pd
@@ -77,10 +82,10 @@ class MarketDataPreparator:
 
     def __init__(
         self,
-        tickers: list[str],
+        tickers: List[str],
         start_date: str,
         end_date: str,
-        tech_indicators: list[str],
+        tech_indicators: List[str],
         train_ratio: float,
         benchmark_ticker: str = "SPY",
         rf_ticker: str = "^IRX",
@@ -108,8 +113,12 @@ class MarketDataPreparator:
         """Return the number of tickers in the universe."""
         return len(self.tickers)
 
-    def create_env_config(self, split: Split) -> dict:
+    def create_env_config(self, split: Split) -> Dict:
         """Build the config dict consumed by :class:`MACEStockTradingEnv`.
+
+        Uses single-pass factorized indexing with a zero-loop contiguous panel
+        fast path (and O(M) scatter fallback for partial/unaligned panels)
+        instead of O(T^2) per-date DataFrame filtering.
 
         Parameters
         ----------
@@ -125,34 +134,144 @@ class MarketDataPreparator:
         """
         df, rf_df = self._get_split(split)
 
-        df = df.sort_values(["date", "tic"], ignore_index=True)
-        date_list = df["date"].unique()
-        tic_list = df["tic"].unique()
+        if df.empty:
+            n_tech = len(self.tech_indicators)
+            return {
+                "date_list": np.empty(0, dtype=object),
+                "price_array": np.empty((0, 0), dtype=np.float64),
+                "tech_array": np.empty((0, n_tech), dtype=np.float64),
+                "volatility_array": np.empty((0, 0), dtype=np.float64),
+                "volume_array": np.empty((0, 0), dtype=np.float64),
+                "adv20_array": np.empty((0, 0), dtype=np.float64),
+                "tbill_rates": np.empty(0, dtype=np.float64),
+                "tic_list": np.empty(0, dtype=object),
+            }
 
-        price_array = []
-        tech_array = []
-        volatility_array = []
-        volume_array = []
-        adv20_array = []
+        date_codes, date_list = pd.factorize(
+            df["date"], sort=False, use_na_sentinel=True
+        )
+        tic_codes, tic_list = pd.factorize(df["tic"], sort=False, use_na_sentinel=True)
 
-        for date in date_list:
-            date_df = df[df["date"] == date]
-            price_array.append(date_df["close"].values)
-            tech_array.append(date_df[self.tech_indicators].values.flatten())
-            volatility_array.append(date_df["volatility"].values)
-            volume_array.append(date_df["volume"].values)
-            adv20_array.append(date_df["adv20"].values)
+        n_days = len(date_list)
+        n_tics = len(tic_list)
+        n_rows = len(df)
+        n_tech = len(self.tech_indicators)
 
-        rf_df = rf_df[rf_df["date"].isin(date_list)]
-        tbill_rates = rf_df["close"].values
+        is_contiguous_panel = False
+        if n_days > 0 and n_tics > 0 and n_rows == n_days * n_tics:
+            expected_dates = np.repeat(np.arange(n_days, dtype=np.intp), n_tics)
+            expected_tics = np.tile(np.arange(n_tics, dtype=np.intp), n_days)
+            if bool(
+                np.array_equal(date_codes, expected_dates)
+                and np.array_equal(tic_codes, expected_tics)
+            ):
+                is_contiguous_panel = True
+
+        if not is_contiguous_panel:
+            date_s = df["date"]
+            tic_s = df["tic"]
+            if (
+                n_rows > 1
+                and not bool(date_s.isna().any())
+                and not bool(tic_s.isna().any())
+            ):
+                d_np = date_s.to_numpy()
+                t_np = tic_s.to_numpy()
+                is_sorted = bool(
+                    np.all(
+                        (d_np[1:] > d_np[:-1])
+                        | ((d_np[1:] == d_np[:-1]) & (t_np[1:] >= t_np[:-1]))
+                    )
+                )
+            else:
+                is_sorted = False
+            if not is_sorted:
+                df = df.sort_values(
+                    ["date", "tic"], kind="mergesort", ignore_index=True
+                )
+                date_codes, date_list = pd.factorize(
+                    df["date"], sort=False, use_na_sentinel=True
+                )
+                tic_codes, tic_list = pd.factorize(
+                    df["tic"], sort=False, use_na_sentinel=True
+                )
+                n_days = len(date_list)
+                n_tics = len(tic_list)
+                n_rows = len(df)
+                if n_days > 0 and n_tics > 0 and n_rows == n_days * n_tics:
+                    expected_dates = np.repeat(np.arange(n_days, dtype=np.intp), n_tics)
+                    expected_tics = np.tile(np.arange(n_tics, dtype=np.intp), n_days)
+                    is_contiguous_panel = bool(
+                        np.array_equal(date_codes, expected_dates)
+                        and np.array_equal(tic_codes, expected_tics)
+                    )
+
+        close_arr = df["close"].to_numpy(dtype=np.float64, copy=False)
+        vol_arr = df["volatility"].to_numpy(dtype=np.float64, copy=False)
+        volume_arr = df["volume"].to_numpy(dtype=np.float64, copy=False)
+        adv20_arr = df["adv20"].to_numpy(dtype=np.float64, copy=False)
+        if n_tech > 0:
+            tech_raw = df[self.tech_indicators].to_numpy(dtype=np.float64, copy=False)
+        else:
+            tech_raw = np.empty((n_rows, 0), dtype=np.float64)
+
+        if is_contiguous_panel:
+            price_array = np.ascontiguousarray(close_arr.reshape(n_days, n_tics))
+            volatility_array = np.ascontiguousarray(vol_arr.reshape(n_days, n_tics))
+            volume_array = np.ascontiguousarray(volume_arr.reshape(n_days, n_tics))
+            adv20_array = np.ascontiguousarray(adv20_arr.reshape(n_days, n_tics))
+            tech_array = (
+                np.ascontiguousarray(tech_raw.reshape(n_days, n_tics * n_tech))
+                if n_tech > 0
+                else np.empty((n_days, 0), dtype=np.float64)
+            )
+        else:
+            price_array = np.full((n_days, n_tics), np.nan, dtype=np.float64)
+            volatility_array = np.full((n_days, n_tics), np.nan, dtype=np.float64)
+            volume_array = np.full((n_days, n_tics), np.nan, dtype=np.float64)
+            adv20_array = np.full((n_days, n_tics), np.nan, dtype=np.float64)
+            tech_3d = np.full((n_days, n_tics, n_tech), np.nan, dtype=np.float64)
+
+            valid_cell = (date_codes >= 0) & (tic_codes >= 0)
+            if valid_cell.any():
+                d_c = date_codes[valid_cell]
+                t_c = tic_codes[valid_cell]
+                price_array[d_c, t_c] = close_arr[valid_cell]
+                volatility_array[d_c, t_c] = vol_arr[valid_cell]
+                volume_array[d_c, t_c] = volume_arr[valid_cell]
+                adv20_array[d_c, t_c] = adv20_arr[valid_cell]
+                if n_tech > 0:
+                    tech_3d[d_c, t_c] = tech_raw[valid_cell]
+
+            tech_array = (
+                tech_3d.reshape(n_days, n_tics * n_tech)
+                if n_tech > 0
+                else np.empty((n_days, 0), dtype=np.float64)
+            )
+
+        rf_dates = rf_df["date"].to_numpy()
+        rf_closes = rf_df["close"].to_numpy(dtype=np.float64, copy=False)
+        if rf_dates.size == n_days and bool(np.array_equal(rf_dates, date_list)):
+            tbill_rates = rf_closes.copy()
+        elif rf_dates.size > 0:
+            rf_dedup = rf_df.drop_duplicates("date", keep="last")
+            rf_idx = pd.Index(rf_dedup["date"]).get_indexer(date_list)
+            tbill_rates = np.full(n_days, np.nan, dtype=np.float64)
+            valid_rf = rf_idx >= 0
+            if valid_rf.any():
+                tbill_rates[valid_rf] = rf_dedup["close"].to_numpy(
+                    dtype=np.float64, copy=False
+                )[rf_idx[valid_rf]]
+        else:
+            tbill_rates = np.full(n_days, np.nan, dtype=np.float64)
 
         return {
             "date_list": date_list,
-            "price_array": np.array(price_array),
-            "tech_array": np.array(tech_array),
-            "volatility_array": np.array(volatility_array),
-            "volume_array": np.array(volume_array),
-            "adv20_array": np.array(adv20_array),
+            "price_array": price_array,
+            "tech_array": tech_array,
+            "volatility_array": volatility_array,
+            "volume_array": volume_array,
+            "adv20_array": adv20_array,
             "tbill_rates": tbill_rates,
             "tic_list": tic_list,
         }
@@ -163,11 +282,31 @@ class MarketDataPreparator:
             return self._train_benchmark_df
         return self._trade_benchmark_df
 
-    def _get_split(self, split: Split) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def _get_split(self, split: Split) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """Return ``(market_df, rf_df)`` for the requested split."""
         if split is Split.TRAIN:
             return self._train_df, self._train_rf_df
         return self._trade_df, self._trade_rf_df
+
+    @staticmethod
+    def _write_pickle_atomic(df: pd.DataFrame, cache_path: str) -> None:
+        """Atomically persist a DataFrame pickle so interrupted writes never corrupt cache."""
+        cache_dir = os.path.dirname(os.path.abspath(cache_path))
+        os.makedirs(cache_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=cache_dir, prefix=".cache_tmp_", suffix=".pickle"
+        )
+        os.close(fd)
+        try:
+            df.to_pickle(tmp_path)
+            os.replace(tmp_path, cache_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     def _prepare(self) -> None:
         """Download (or load from cache) and separate market / benchmark / rf."""
@@ -177,62 +316,108 @@ class MarketDataPreparator:
             log.info("No cache found. Fetching and processing data...")
             processed_df = self._fetch_data()
             log.info(f"Saving data to cache: {cache_path}")
-            processed_df.to_pickle(cache_path)
+            self._write_pickle_atomic(processed_df, cache_path)
         else:
             log.info(f"Loading cached data from {cache_path}")
             processed_df = pd.read_pickle(cache_path)
 
-        self._market_df = (
-            processed_df[processed_df["tic"].isin(self.tickers)]
-            .sort_values(by=["date", "tic"])
-            .reset_index(drop=True)
-        )
-        self._benchmark_df = (
-            processed_df[processed_df["tic"] == self.benchmark_ticker]
-            .sort_values(by=["date", "tic"])
-            .reset_index(drop=True)
-        )
-        self._rf_df = (
-            processed_df[processed_df["tic"] == self.rf_ticker]
-            .sort_values(by=["date", "tic"])
-            .reset_index(drop=True)
-        )
+        if processed_df.empty:
+            empty_df = processed_df.iloc[0:0].copy()
+            self._market_df = empty_df
+            self._benchmark_df = empty_df
+            self._rf_df = empty_df
+            return
+
+        processed_df = processed_df.sort_values(by=["date", "tic"], kind="mergesort")
+        tic_series = processed_df["tic"]
+
+        bench_mask = (tic_series == self.benchmark_ticker).to_numpy()
+        rf_mask = (tic_series == self.rf_ticker).to_numpy()
+        if self.tickers:
+            mkt_mask = tic_series.isin(frozenset(self.tickers)).to_numpy()
+        else:
+            mkt_mask = np.zeros(len(processed_df), dtype=bool)
+
+        self._market_df = processed_df.loc[mkt_mask].reset_index(drop=True)
+        self._benchmark_df = processed_df.loc[bench_mask].reset_index(drop=True)
+        self._rf_df = processed_df.loc[rf_mask].reset_index(drop=True)
 
     def _split(self) -> None:
         """Split the prepared data into train / trade sets by date."""
-        unique_dates = sorted(self._market_df["date"].unique())
-        split_index = int(len(unique_dates) * self.train_ratio)
+        unique_dates = self._market_df["date"].unique()
+        if unique_dates.size == 0:
+            empty_mkt = self._market_df.iloc[0:0].copy()
+            empty_bench = self._benchmark_df.iloc[0:0].copy()
+            empty_rf = self._rf_df.iloc[0:0].copy()
+            self._train_df = empty_mkt
+            self._trade_df = empty_mkt.copy()
+            self._train_benchmark_df = empty_bench
+            self._trade_benchmark_df = empty_bench.copy()
+            self._train_rf_df = empty_rf
+            self._trade_rf_df = empty_rf.copy()
+            return
+
+        split_index = max(
+            0, min(int(len(unique_dates) * self.train_ratio), len(unique_dates) - 1)
+        )
         split_date = unique_dates[split_index]
 
-        self._train_df = self._market_df[self._market_df.date < split_date]
-        self._trade_df = self._market_df[self._market_df.date >= split_date]
-        self._train_benchmark_df = self._benchmark_df[
-            self._benchmark_df.date < split_date
-        ]
-        self._trade_benchmark_df = self._benchmark_df[
-            self._benchmark_df.date >= split_date
+        self._train_df = self._market_df[
+            self._market_df["date"] < split_date
         ].reset_index(drop=True)
-        self._train_rf_df = self._rf_df[self._rf_df.date < split_date]
-        self._trade_rf_df = self._rf_df[self._rf_df.date >= split_date].reset_index(
+        self._trade_df = self._market_df[
+            self._market_df["date"] >= split_date
+        ].reset_index(drop=True)
+        self._train_benchmark_df = self._benchmark_df[
+            self._benchmark_df["date"] < split_date
+        ].reset_index(drop=True)
+        self._trade_benchmark_df = self._benchmark_df[
+            self._benchmark_df["date"] >= split_date
+        ].reset_index(drop=True)
+        self._train_rf_df = self._rf_df[self._rf_df["date"] < split_date].reset_index(
+            drop=True
+        )
+        self._trade_rf_df = self._rf_df[self._rf_df["date"] >= split_date].reset_index(
             drop=True
         )
 
-        log.info(
-            f"Training from {self._train_df.date.min()} to {self._train_df.date.max()}"
-        )
-        log.info(
-            f"Trading from {self._trade_df.date.min()} to {self._trade_df.date.max()}"
-        )
+        if not self._train_df.empty:
+            log.info(
+                f"Training from {self._train_df['date'].min()} "
+                f"to {self._train_df['date'].max()}"
+            )
+        if not self._trade_df.empty:
+            log.info(
+                f"Trading from {self._trade_df['date'].min()} "
+                f"to {self._trade_df['date'].max()}"
+            )
 
     def _get_cache_path(self) -> str:
-        """Deterministic cache-file path based on request parameters."""
+        """Deterministic, collision-free cache-file path covering all request parameters."""
         os.makedirs(self.cache_dir, exist_ok=True)
-        tickers_str = ",".join(sorted(self.tickers))
-        cache_key = (
-            f"{tickers_str}_{self.start_date}_{self.end_date}"
-            f"_{self.benchmark_ticker}_{self.rf_ticker}"
+        ds_val = (
+            self.data_source.value
+            if isinstance(self.data_source, enum.Enum)
+            else str(self.data_source)
         )
-        filename = hashlib.md5(cache_key.encode()).hexdigest() + ".pickle"
+        lib_val = (
+            self.indicator_lib.value
+            if isinstance(self.indicator_lib, enum.Enum)
+            else str(self.indicator_lib)
+        )
+        key_payload = {
+            "schema": "v2",
+            "tickers": sorted(set(self.tickers)),
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "tech_indicators": list(self.tech_indicators),
+            "benchmark_ticker": self.benchmark_ticker,
+            "rf_ticker": self.rf_ticker,
+            "data_source": ds_val,
+            "indicator_lib": lib_val,
+        }
+        cache_key = json.dumps(key_payload, separators=(",", ":"), sort_keys=True)
+        filename = hashlib.sha256(cache_key.encode("utf-8")).hexdigest() + ".pickle"
         return os.path.join(self.cache_dir, filename)
 
     def _fetch_data(self) -> pd.DataFrame:
@@ -254,17 +439,31 @@ class MarketDataPreparator:
         )
 
         df = p.dataframe
-        df = df.sort_values(by=["time", "tic"]).reset_index(drop=True)
+        df = df.drop(["index"], axis=1, errors="ignore")
         df = df.rename(columns={"time": "date"})
 
-        df["daily_return"] = df.groupby("tic")["close"].pct_change()
-        df["volatility"] = df.groupby("tic")["daily_return"].transform(
-            lambda x: x.shift(1).rolling(window=20, min_periods=2).std()
+        # Sort once by (tic, date) so rolling per-ticker ops run on contiguous memory
+        # using native vectorized groupby/rolling instead of per-ticker Python lambdas
+        # or deprecated groupby().apply().
+        df = df.sort_values(by=["tic", "date"], kind="mergesort").reset_index(drop=True)
+        grp = df.groupby("tic", sort=False)
+        df["daily_return"] = grp["close"].pct_change(fill_method=None)
+        df["volatility"] = (
+            grp["daily_return"]
+            .shift(1)
+            .groupby(df["tic"], sort=False)
+            .rolling(window=20, min_periods=2)
+            .std()
+            .droplevel(0)
         )
-        df["adv20"] = df.groupby("tic")["volume"].transform(
-            lambda x: x.shift(1).rolling(window=20, min_periods=1).mean()
+        df["adv20"] = (
+            grp["volume"]
+            .shift(1)
+            .groupby(df["tic"], sort=False)
+            .rolling(window=20, min_periods=1)
+            .mean()
+            .droplevel(0)
         )
-        df = df.drop(["index"], axis=1, errors="ignore")
 
         # First date where all derived indicators are valid
         indicator_cols = self.tech_indicators + [
@@ -286,7 +485,13 @@ class MarketDataPreparator:
         )
         df = df[df["date"] >= valid_start_date].copy()
 
-        # Forward-fill remaining NaNs within each stock, then zero-fill
-        df = df.groupby("tic", group_keys=False).apply(lambda x: x.ffill())
-        df = df.fillna(0).reset_index(drop=True)
+        # Forward-fill remaining NaNs within each stock without groupby().apply()
+        non_tic_cols = [c for c in df.columns if c != "tic"]
+        ffilled = df[non_tic_cols].groupby(df["tic"], sort=False).ffill()
+        df[non_tic_cols] = ffilled
+        df = (
+            df.sort_values(by=["date", "tic"], kind="mergesort")
+            .fillna(0)
+            .reset_index(drop=True)
+        )
         return df
