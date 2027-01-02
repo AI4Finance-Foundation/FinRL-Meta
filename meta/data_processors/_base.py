@@ -6,7 +6,11 @@ from typing import List
 import numpy as np
 import pandas as pd
 import stockstats
-import talib
+
+try:
+    import talib
+except ImportError:
+    talib = None
 
 from meta.config import BINANCE_BASE_URL
 from meta.config import TIME_ZONE_BERLIN
@@ -90,7 +94,7 @@ class _Base:
             self.dataframe.rename(columns={"date": "time"}, inplace=True)
         if "datetime" in self.dataframe.columns.values.tolist():
             self.dataframe.rename(columns={"datetime": "time"}, inplace=True)
-        if self.data_source == DataSource.ccxt:
+        if self.data_source == DataSource.ccxt and "time" not in self.dataframe.columns:
             self.dataframe.rename(columns={"index": "time"}, inplace=True)
 
         if self.data_source == DataSource.ricequant:
@@ -124,6 +128,9 @@ class _Base:
 
     def fillna(self):
         df = self.dataframe
+        if df.empty:
+            self.dataframe = df.copy()
+            return
 
         dfcode = pd.DataFrame(columns=["tic"])
         dfdate = pd.DataFrame(columns=["time"])
@@ -135,28 +142,24 @@ class _Base:
         # the old pandas may not support pd.merge(how="cross")
         try:
             df1 = pd.merge(dfcode, dfdate, how="cross")
-        except:
+        except TypeError:
             print("Please wait for a few seconds...")
-            df1 = pd.DataFrame(columns=["tic", "time"])
-            for i in range(dfcode.shape[0]):
-                for j in range(dfdate.shape[0]):
-                    df1 = df1.append(
-                        pd.DataFrame(
-                            data={
-                                "tic": dfcode.iat[i, 0],
-                                "time": dfdate.iat[j, 0],
-                            },
-                            index=[(i + 1) * (j + 1) - 1],
-                        )
-                    )
+            df1 = pd.DataFrame(
+                [
+                    {"tic": dfcode.iat[i, 0], "time": dfdate.iat[j, 0]}
+                    for i in range(dfcode.shape[0])
+                    for j in range(dfdate.shape[0])
+                ],
+                columns=["tic", "time"],
+            )
 
         df = pd.merge(df1, df, how="left", on=["tic", "time"])
 
         # back fill missing data then front fill
-        df_new = pd.DataFrame(columns=df.columns)
-        for i in df.tic.unique():
-            df_tmp = df[df.tic == i].fillna(method="bfill").fillna(method="ffill")
-            df_new = pd.concat([df_new, df_tmp], ignore_index=True)
+        df_new = pd.concat(
+            [df[df.tic == i].bfill().ffill() for i in df.tic.unique()],
+            ignore_index=True,
+        )
 
         df_new = df_new.fillna(0)
 
@@ -261,6 +264,11 @@ class _Base:
         self.dataframe = df
 
     def _calculate_talib_indicators(self, df, tech_indicator_list):
+        if talib is None:
+            raise ImportError(
+                "talib is required when using IndicatorLib.TALIB. "
+                "Install TA-Lib or use IndicatorLib.STOCKSTATS."
+            )
         # fillna to avoid problems with talib
         df = df.ffill()
 
@@ -351,9 +359,9 @@ class _Base:
         # use returns to calculate turbulence
         df_price_pivot = df_price_pivot.pct_change()
 
-        unique_date = self.dataframe["time"].unique()
+        unique_date = df_price_pivot.index
         # start after a year
-        start = time_period
+        start = min(time_period, len(unique_date))
         turbulence_index = [0] * start
         # turbulence_index = [0]
         count = 0
@@ -369,22 +377,32 @@ class _Base:
                 hist_price.isna().sum().min() :
             ].dropna(axis=1)
 
-            cov_temp = filtered_hist_price.cov()
-            current_temp = current_price[list(filtered_hist_price)] - np.mean(
-                filtered_hist_price, axis=0
-            )
-            # cov_temp = hist_price.cov()
-            # current_temp=(current_price - np.mean(hist_price,axis=0))
-
-            temp = current_temp.values.dot(np.linalg.pinv(cov_temp)).dot(
-                current_temp.values.T
-            )
-            if temp > 0:
-                count += 1
-                # avoid large outlier because of the calculation just begins: else turbulence_temp = 0
-                turbulence_temp = temp[0][0] if count > 2 else 0
-            else:
+            if (
+                filtered_hist_price.empty
+                or filtered_hist_price.shape[1] == 0
+                or filtered_hist_price.dropna().shape[0] < 2
+            ):
                 turbulence_temp = 0
+            else:
+                cov_temp = filtered_hist_price.cov()
+                if cov_temp.isna().all().all():
+                    turbulence_temp = 0
+                else:
+                    current_temp = current_price[list(filtered_hist_price)] - np.mean(
+                        filtered_hist_price, axis=0
+                    )
+                    # cov_temp = hist_price.cov()
+                    # current_temp=(current_price - np.mean(hist_price,axis=0))
+
+                    temp = current_temp.values.dot(np.linalg.pinv(cov_temp)).dot(
+                        current_temp.values.T
+                    )
+                    if temp.size == 1 and temp.item() > 0:
+                        count += 1
+                        # avoid large outlier because of the calculation just begins: else turbulence_temp = 0
+                        turbulence_temp = float(temp.item()) if count > 2 else 0
+                    else:
+                        turbulence_temp = 0
             turbulence_index.append(turbulence_temp)
 
         turbulence_index = pd.DataFrame(
@@ -444,23 +462,30 @@ class _Base:
         #     df = df.merge(vix, on="date")
         #     df = df.sort_values(["date", "tic"]).reset_index(drop=True)
 
-        elif self.data_source == DataSource.yahoofinance:
+        if self.data_source == DataSource.yahoofinance:
             ticker = "^VIX"
         elif self.data_source == DataSource.alpaca:
             ticker = "VIXY"
         elif self.data_source == DataSource.wrds:
             ticker = "vix"
         else:
-            pass
+            print(
+                f"VIX is not applicable for {self.data_source}. Return original DataFrame"
+            )
+            return None
+
         df = self.dataframe.copy()
-        self.dataframe = [ticker]
-        # self.download_data(self.start_date, self.end_date, self.time_interval)
-        self.download_data([ticker], save_path="./data/vix.csv")
-        self.clean_data()
-        cleaned_vix = self.dataframe
-        # .rename(columns={ticker: "vix"})
-        vix = cleaned_vix[["time", "close"]]
-        cleaned_vix = vix.rename(columns={"close": "vix"})
+        try:
+            # self.download_data(self.start_date, self.end_date, self.time_interval)
+            self.download_data([ticker], save_path="./data/vix.csv")
+            self.clean_data()
+            cleaned_vix = self.dataframe
+            # .rename(columns={ticker: "vix"})
+            vix = cleaned_vix[["time", "close"]]
+            cleaned_vix = vix.rename(columns={"close": "vix"})
+        except Exception:
+            self.dataframe = df
+            raise
 
         df = df.merge(cleaned_vix, on="time")
         df = df.sort_values(["time", "tic"]).reset_index(drop=True)
@@ -485,8 +510,15 @@ class _Base:
             ]
         )
         if if_vix:
-            risk_array = np.column_stack(
-                [self.dataframe[self.dataframe.tic == tic].vix for tic in unique_ticker]
+            risk_array = (
+                np.column_stack(
+                    [
+                        self.dataframe[self.dataframe.tic == tic].vix
+                        for tic in unique_ticker
+                    ]
+                )
+                if "vix" in self.dataframe.columns
+                else None
             )
         else:
             risk_array = (
@@ -636,18 +668,17 @@ class _Base:
         return ticker
 
     def save_data(self, path):
-        if ".csv" in path:
-            path = path.split("/")
-            filename = path[-1]
-            path = "/".join(path[:-1] + [""])
+        if not path:
+            raise ValueError("path must not be empty")
+        _, ext = os.path.splitext(path)
+        if ext.lower() != ".csv":
+            file_path = os.path.join(path, "dataset.csv")
         else:
-            if path[-1] == "/":
-                filename = "dataset.csv"
-            else:
-                filename = "/dataset.csv"
-
-        os.makedirs(path, exist_ok=True)
-        self.dataframe.to_csv(path + filename, index=False)
+            file_path = path
+        dir_path = os.path.dirname(file_path)
+        if dir_path:
+            os.makedirs(dir_path, exist_ok=True)
+        self.dataframe.to_csv(file_path, index=False)
 
     def load_data(self, path):
         assert ".csv" in path  # only support csv format now
@@ -665,18 +696,20 @@ def calc_time_zone(
     use_time_zone_selfdefined: int,
 ) -> str:
     assert isinstance(ticker_list, list)
-    ticker_list = ticker_list[0]
     if use_time_zone_selfdefined == 1:
-        time_zone = time_zone_selfdefined
-    elif ticker_list in HSI_50_TICKER + SSE_50_TICKER + CSI_300_TICKER:
+        return time_zone_selfdefined
+    if not ticker_list:
+        return TIME_ZONE_USEASTERN
+    ticker = ticker_list[0]
+    if ticker in HSI_50_TICKER + SSE_50_TICKER + CSI_300_TICKER:
         time_zone = TIME_ZONE_SHANGHAI
-    elif ticker_list in DOW_30_TICKER + NAS_100_TICKER + SP_500_TICKER:
+    elif ticker in DOW_30_TICKER + NAS_100_TICKER + SP_500_TICKER:
         time_zone = TIME_ZONE_USEASTERN
-    elif ticker_list == CAC_40_TICKER:
+    elif ticker in CAC_40_TICKER:
         time_zone = TIME_ZONE_PARIS
-    elif ticker_list in DAX_30_TICKER + TECDAX_TICKER + MDAX_50_TICKER + SDAX_50_TICKER:
+    elif ticker in DAX_30_TICKER + TECDAX_TICKER + MDAX_50_TICKER + SDAX_50_TICKER:
         time_zone = TIME_ZONE_BERLIN
-    elif ticker_list == LQ45_TICKER:
+    elif ticker in LQ45_TICKER:
         time_zone = TIME_ZONE_JAKARTA
     else:
         # hack needed to have this working with vix indicator
