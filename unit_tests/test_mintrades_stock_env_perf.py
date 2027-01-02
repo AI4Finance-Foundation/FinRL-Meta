@@ -329,14 +329,15 @@ def test_single_ticker_dataframe_supported():
 
 def test_nullable_dtypes_na_index_and_float32_action_precision():
     dates = pd.date_range("2022-01-01", periods=3, freq="B")
+    day_dates = [d for d in dates for _ in range(2)]
     df = pd.DataFrame(
         {
-            "date": list(dates) * 2,
-            "tic": ["STK0"] * 3 + ["STK1"] * 3,
+            "date": day_dates,
+            "tic": ["STK0", "STK1"] * 3,
             "close": pd.Series(
-                [100.0, 102.0, 104.0, 50.0, pd.NA, 55.0], dtype="Float64"
+                [100.0, 50.0, 102.0, pd.NA, 104.0, 55.0], dtype="Float64"
             ),
-            "macd": pd.Series([1, pd.NA, 3, 4, 5, 6], dtype="Int64"),
+            "macd": pd.Series([1, 4, pd.NA, 5, 3, 6], dtype="Int64"),
         }
     )
     df.index = pd.Index([0, 0, 1, 1, 2, 2])
@@ -356,39 +357,38 @@ def test_nullable_dtypes_na_index_and_float32_action_precision():
     )
     env.reset()
     # float32(0.29) * 100 == 29.0 in float32 (even when another entry is non-finite);
-    # buys 29 shares of STK0 while leaving STK1 at 0 shares.
-    env.step(np.array([0.29, np.nan], dtype=np.float32))
+    # buys 29 shares of STK0 while leaving STK1 at 0 shares, and lands on day 1
+    # where STK1 has a pd.NA close.
+    s0, r0, term0, _, _ = env.step(np.array([0.29, np.nan], dtype=np.float32))
+    assert not term0
     assert env.actions_memory[-1][0] == 29
     assert env.actions_memory[-1][1] == 0
-    assert env.state[3] == pytest.approx(29.0)
-    assert env.state[4] == pytest.approx(0.0)
+    assert s0[3] == pytest.approx(29.0)
+    assert s0[4] == pytest.approx(0.0)
+    assert np.isnan(s0[2])
+    assert np.isfinite(env.asset_memory[-1])
+    assert np.isfinite(r0)
 
-    # Step across the pd.NA close day (day 1: STK1 is pd.NA with 0 shares) and
-    # through the following day + terminal step: asset_memory and rewards must
-    # remain strictly finite (no NaN poisoning from unheld pd.NA close).
+    # Step through day 1 (trading across unheld pd.NA close) into day 2 and
+    # terminal step: asset_memory and all subsequent rewards must stay finite.
     _, r1, term1, _, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
     assert not term1
-    assert np.isnan(env.state[2])  # landed on day 1 where STK1 close is pd.NA
     assert np.isfinite(env.asset_memory[-1])
     assert np.isfinite(r1)
     _, r2, term2, _, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
-    assert not term2
-    assert np.isfinite(env.asset_memory[-1])
-    assert np.isfinite(r2)
-    _, r3, term3, _, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
-    assert term3
+    assert term2
     assert all(np.isfinite(v) for v in env.asset_memory)
-    assert np.isfinite(r3)
+    assert np.isfinite(r2)
 
     # Index containing NaN must not corrupt the last day via factorize code == -1
     df_na = pd.DataFrame(
         {
-            "date": list(dates) * 2,
-            "tic": ["STK0"] * 3 + ["STK1"] * 3,
+            "date": day_dates,
+            "tic": ["STK0", "STK1"] * 3,
             "close": pd.array(
-                [100.0, 102.0, 104.0, 50.0, 55.0, 999.0], dtype="Float64"
+                [100.0, 50.0, 102.0, 55.0, 104.0, 999.0], dtype="Float64"
             ),
-            "macd": pd.array([1, pd.NA, 3, 4, 5, 6], dtype="Int64"),
+            "macd": pd.array([1, 4, pd.NA, 5, 3, 6], dtype="Int64"),
         },
         index=pd.Index([0, 0, 1, 1, 2, np.nan]),
     )
@@ -408,8 +408,9 @@ def test_nullable_dtypes_na_index_and_float32_action_precision():
     )
     env_na.reset()
     assert env_na._close_panel[0, 0] == pytest.approx(100.0)
-    assert env_na._close_panel[1, 0] == pytest.approx(104.0)
-    assert env_na._close_panel[2, 0] == pytest.approx(55.0)
+    assert env_na._close_panel[1, 0] == pytest.approx(102.0)
+    assert env_na._close_panel[2, 0] == pytest.approx(104.0)
+    assert env_na._close_panel[2, 1] != pytest.approx(999.0)
     # Row with index=NaN (close=999.0, factorize code == -1) must be excluded
     assert np.isnan(env_na._close_panel[2, 1])
 
