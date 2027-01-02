@@ -312,37 +312,40 @@ def test_align_train_test_rolling_sharpe_chronological_and_overlapping():
     )
 
     # n_train == 0 with unsorted test_dates and n_test == 0 with unsorted train_dates
+    rev_sub = np.arange(199, -1, -1)
     tr0, te0, trb0, teb0 = BacktestReportGenerator._align_train_test_rolling_sharpe(
         np.empty(0, dtype=long_dates.dtype),
         np.empty(0, dtype=np.float64),
         np.empty(0, dtype=np.float64),
-        long_dates[rev_tr[:10]],
-        long_r[rev_tr[:10]],
-        long_b[rev_tr[:10]],
+        long_dates[rev_sub],
+        long_r[rev_sub],
+        long_b[rev_sub],
     )
     assert len(tr0) == 0 and len(trb0) == 0
     np.testing.assert_allclose(
-        te0, ref_long_r[242:252], rtol=1e-12, atol=1e-12, equal_nan=True
+        te0, ref_long_r[rev_sub], rtol=1e-12, atol=1e-12, equal_nan=True
     )
     np.testing.assert_allclose(
-        teb0, ref_long_b[242:252], rtol=1e-12, atol=1e-12, equal_nan=True
+        teb0, ref_long_b[rev_sub], rtol=1e-12, atol=1e-12, equal_nan=True
     )
+    assert np.all(np.isfinite(te0[180:]))
 
     tr1, te1, trb1, teb1 = BacktestReportGenerator._align_train_test_rolling_sharpe(
-        long_dates[rev_tr[:10]],
-        long_r[rev_tr[:10]],
-        long_b[rev_tr[:10]],
+        long_dates[rev_sub],
+        long_r[rev_sub],
+        long_b[rev_sub],
         np.empty(0, dtype=long_dates.dtype),
         np.empty(0, dtype=np.float64),
         np.empty(0, dtype=np.float64),
     )
     assert len(te1) == 0 and len(teb1) == 0
     np.testing.assert_allclose(
-        tr1, ref_long_r[242:252], rtol=1e-12, atol=1e-12, equal_nan=True
+        tr1, ref_long_r[rev_sub], rtol=1e-12, atol=1e-12, equal_nan=True
     )
     np.testing.assert_allclose(
-        trb1, ref_long_b[242:252], rtol=1e-12, atol=1e-12, equal_nan=True
+        trb1, ref_long_b[rev_sub], rtol=1e-12, atol=1e-12, equal_nan=True
     )
+    assert np.all(np.isfinite(tr1[180:]))
 
     # NaT in train_dates must bypass the zero-sort fast path and preserve chronological order
     nat_long_dates = long_dates[:252].copy()
