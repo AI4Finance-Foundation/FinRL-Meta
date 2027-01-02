@@ -69,7 +69,7 @@ class StockEnvNAS100:
 
         self.price_ary, self.tech_ary, turbulence_ary = data_arrays
         self.price_ary = np.asarray(self.price_ary)
-        self.tech_ary = np.asarray(self.tech_ary) * np.float32(2**-7)
+        self.tech_ary = np.asarray(self.tech_ary) * (2**-7)
         self._valid_price_ary = self.price_ary > 0
         self.turbulence_bool = (turbulence_ary > turbulence_thresh).astype(np.float32)
         self.turbulence_ary = (
@@ -110,7 +110,9 @@ class StockEnvNAS100:
         self.target_return = 2.2
         self.episode_return = 0.0
         self._state_scale = np.float32(2**-6)
-        self._state_dtype = np.result_type(self.price_ary.dtype, np.float32)
+        self._state_dtype = np.result_type(
+            self.price_ary.dtype, self.tech_ary.dtype, np.float32
+        )
 
     def reset(self):
         self.day = 0
@@ -259,7 +261,7 @@ class StockEnvNAS100:
                     )
                     self.amount += holdings_val * self._sell_cost_mult
                     self.stocks[:] = 0.0
-                    self.stocks_cd[:] = 0.0
+                self.stocks_cd[:] = 0.0
             elif np.any(valid_price):
                 vp_stocks = self.stocks[valid_price]
                 if np.any(vp_stocks > 0.0):
@@ -271,7 +273,7 @@ class StockEnvNAS100:
                     )
                     self.amount += holdings_val * self._sell_cost_mult
                     self.stocks[valid_price] = 0.0
-                    self.stocks_cd[valid_price] = 0.0
+                self.stocks_cd[valid_price] = 0.0
 
         state = self.get_state(price)
         total_asset = self.amount + float(

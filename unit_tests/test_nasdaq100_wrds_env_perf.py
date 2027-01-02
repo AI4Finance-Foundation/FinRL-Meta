@@ -296,3 +296,80 @@ def test_draw_cumulative_return_and_missing_load_data(tmp_path, monkeypatch):
     # Missing .npy file raises FileNotFoundError instead of UnboundLocalError
     with pytest.raises(FileNotFoundError):
         env.load_data(str(tmp_path))
+
+
+def test_consecutive_turbulence_resets_stocks_cd_consistently():
+    price_ary = np.array(
+        [
+            [100.0, 50.0, 0.0],
+            [105.0, 48.0, 0.0],
+            [106.0, 49.0, 0.0],
+            [107.0, 50.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    tech_ary = np.zeros((4, 2), dtype=np.float32)
+    # Consecutive turbulence steps (matching real NASDAQ-100 390x daily repetition)
+    turb_ary = np.array([0.0, 50.0, 50.0, 50.0], dtype=np.float32)
+
+    env = StockEnvNAS100(
+        cwd=None,
+        price_ary=price_ary,
+        tech_ary=tech_ary,
+        turbulence_ary=turb_ary,
+        turbulence_thresh=30.0,
+        sell_cost_pct=0.01,
+        data_gap=1,
+    )
+    env.reset()
+    env.stocks = np.array([10.0, 20.0, 5.0], dtype=np.float32)
+    env.stocks_cd = np.array([3.0, 3.0, 3.0], dtype=np.float32)
+    env.amount = 1000.0
+
+    # Step 1: first turbulence step liquidates priced stocks (0, 1) and resets their cd to 0
+    env.step(np.zeros(3, dtype=np.float32))
+    np.testing.assert_array_equal(env.stocks, [0.0, 0.0, 5.0])
+    np.testing.assert_array_equal(env.stocks_cd, [0.0, 0.0, 4.0])
+
+    # Step 2: consecutive turbulence step with 0 priced holdings still resets valid-priced cd to 0
+    env.step(np.zeros(3, dtype=np.float32))
+    np.testing.assert_array_equal(env.stocks, [0.0, 0.0, 5.0])
+    np.testing.assert_array_equal(env.stocks_cd, [0.0, 0.0, 5.0])
+
+    # Also verify when all prices are valid
+    price_all = np.full((4, 2), 100.0, dtype=np.float32)
+    env_all = StockEnvNAS100(
+        cwd=None,
+        price_ary=price_all,
+        tech_ary=np.zeros((4, 2), dtype=np.float32),
+        turbulence_ary=np.array([0.0, 50.0, 50.0, 0.0], dtype=np.float32),
+        turbulence_thresh=30.0,
+        data_gap=1,
+    )
+    env_all.reset()
+    env_all.stocks = np.array([10.0, 0.0], dtype=np.float32)
+    env_all.stocks_cd = np.array([2.0, 2.0], dtype=np.float32)
+    env_all.step(np.zeros(2, dtype=np.float32))
+    np.testing.assert_array_equal(env_all.stocks_cd, [0.0, 0.0])
+    env_all.step(np.zeros(2, dtype=np.float32))
+    np.testing.assert_array_equal(env_all.stocks_cd, [0.0, 0.0])
+
+
+def test_get_state_preserves_float64_tech_ary_precision():
+    price_ary = np.full((4, 2), 100.0, dtype=np.float32)
+    tech_val = np.float64(1.0 + 2.0**-25) * 128.0
+    tech_ary = np.full((4, 3), tech_val, dtype=np.float64)
+    turb_ary = np.zeros(4, dtype=np.float32)
+
+    env = StockEnvNAS100(
+        cwd=None,
+        price_ary=price_ary,
+        tech_ary=tech_ary,
+        turbulence_ary=turb_ary,
+        data_gap=1,
+    )
+    assert env._state_dtype == np.float64
+    state = env.reset()
+    assert state.dtype == np.float64
+    expected_tech = tech_val * (2.0**-7)
+    np.testing.assert_allclose(state[-3:], expected_tech, rtol=0.0, atol=0.0)
