@@ -267,3 +267,205 @@ def test_empty_dataframe_and_missing_alpaca_package(monkeypatch):
     monkeypatch.setattr(alpaca_mod, "tradeapi", None)
     with pytest.raises(ModuleNotFoundError, match="alpaca_trade_api"):
         Alpaca("alpaca", "2021-01-04", "2021-01-05", "1m", API=None)
+
+
+def test_fetch_latest_data_preserves_ticker_order_halted_and_dataframe(monkeypatch):
+    proc = _make_offline_alpaca()
+    sentinel_df = pd.DataFrame({"sentinel": [1, 2]})
+    proc.dataframe = sentinel_df
+
+    times = pd.date_range(
+        "2021-01-04 09:30:00", periods=3, freq="1min", tz="America/New_York"
+    )
+    msft_df = pd.DataFrame(
+        {
+            "time": times,
+            "open": [200.0, 201.0, 202.0],
+            "high": [200.5, 201.5, 202.5],
+            "low": [199.5, 200.5, 201.5],
+            "close": [200.2, 201.2, 202.2],
+            "volume": [50.0, 60.0, 70.0],
+        }
+    )
+    aapl_df = pd.DataFrame(
+        {
+            "time": times,
+            "open": [100.0, 101.0, 102.0],
+            "high": [100.5, 101.5, 102.5],
+            "low": [99.5, 100.5, 101.5],
+            "close": [100.2, 101.2, 102.2],
+            "volume": [10.0, 20.0, 30.0],
+        }
+    )
+    empty_df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    vixy_df = pd.DataFrame({"close": [21.0]})
+
+    bar_map = {"MSFT": msft_df, "AAPL": aapl_df, "HALTED": empty_df, "VIXY": vixy_df}
+
+    def fake_get_barset(symbols, time_interval, limit=100):
+        sym = symbols[0]
+        frame = bar_map[sym]
+        if "time" in frame.columns:
+            frame = frame.set_index("time")
+        return types.SimpleNamespace(df={sym: frame})
+
+    proc.api = types.SimpleNamespace(get_barset=fake_get_barset)
+
+    captured = {}
+
+    def fake_add_tech(new_df, tech_list):
+        captured["cleaned"] = new_df.copy()
+        return new_df
+
+    def fake_df_to_array(df, tech_list, if_vix=True):
+        tics = list(df["tic"].drop_duplicates())
+        arr = np.array(
+            [[df[df["tic"] == t]["close"].iloc[-1] for t in tics]] * len(times),
+            dtype=np.float64,
+        )
+        return arr, np.ones_like(arr), np.zeros(len(times))
+
+    monkeypatch.setattr(proc, "add_technical_indicator", fake_add_tech)
+    monkeypatch.setattr(proc, "df_to_array", fake_df_to_array)
+
+    # 1. Unsorted ticker_list ["MSFT", "AAPL"] must NOT be reordered to ["AAPL", "MSFT"]
+    #    and fetch_latest_data must NOT overwrite proc.dataframe.
+    latest_price, latest_tech, latest_turb = proc.fetch_latest_data(
+        ["MSFT", "AAPL"], "1Min", ["macd", "rsi"], limit=3
+    )
+    cleaned = captured["cleaned"]
+    assert list(cleaned["tic"].iloc[:3].unique()) == ["MSFT"]
+    assert list(cleaned["tic"].iloc[3:].unique()) == ["AAPL"]
+    np.testing.assert_allclose(latest_price, [202.2, 102.2])
+    assert latest_tech.shape == (2,)
+    assert latest_turb[0] == 21.0
+    assert proc.dataframe is sentinel_df
+
+    # 2. Halted ticker returning empty barset must stay zero-filled at index 0 (not dropped)
+    latest_price_h, latest_tech_h, _ = proc.fetch_latest_data(
+        ["HALTED", "AAPL"], "1Min", ["macd", "rsi"], limit=3
+    )
+    cleaned_h = captured["cleaned"]
+    assert len(cleaned_h) == 2 * 3
+    assert list(cleaned_h["tic"].iloc[:3].unique()) == ["HALTED"]
+    assert list(cleaned_h["tic"].iloc[3:].unique()) == ["AAPL"]
+    np.testing.assert_allclose(latest_price_h, [0.0, 102.2])
+    assert latest_tech_h.shape == (2,)
+
+    # 3. All-empty barsets and empty ticker_list return safely without AttributeError
+    latest_price_empty, latest_tech_empty, latest_turb_empty = proc.fetch_latest_data(
+        ["HALTED"], "1Min", ["macd", "rsi"], limit=3
+    )
+    np.testing.assert_allclose(latest_price_empty, [0.0])
+    np.testing.assert_allclose(latest_tech_empty, [0.0, 0.0])
+    assert latest_turb_empty[0] == 21.0
+
+    lp0, lt0, _ = proc.fetch_latest_data([], "1Min", ["macd", "rsi"], limit=3)
+    assert len(lp0) == 0
+    assert len(lt0) == 2
+    assert proc.dataframe is sentinel_df
+
+
+def test_dst_spanning_offsets_and_transition_timestamps():
+    # 1. DST-spanning tz-offset strings (-05:00 -> -04:00) must align accurately
+    grid = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2021-03-12 09:30:00", tz="America/New_York"),
+            pd.Timestamp("2021-03-12 09:31:00", tz="America/New_York"),
+            pd.Timestamp("2021-03-15 09:30:00", tz="America/New_York"),
+            pd.Timestamp("2021-03-15 09:31:00", tz="America/New_York"),
+        ]
+    )
+    df_offsets = pd.DataFrame(
+        {
+            "time": [
+                "2021-03-12 09:30:00-05:00",
+                "2021-03-15 09:30:00-04:00",
+            ],
+            "open": [100.0, 110.0],
+            "high": [101.0, 111.0],
+            "low": [99.0, 109.0],
+            "close": [100.5, 110.5],
+            "volume": [50.0, 60.0],
+            "tic": ["AAPL", "AAPL"],
+        }
+    )
+    out = Alpaca._align_and_fill_panel(df_offsets, ["AAPL"], grid, log_missing=False)
+    assert np.allclose(out["close"].to_numpy(), [100.5, 100.5, 110.5, 110.5])
+    assert np.allclose(out["volume"].to_numpy(), [50.0, 0.0, 60.0, 0.0])
+
+    # 2. Off-grid naive timestamps hitting spring-forward / fall-back DST transitions
+    #    must localize as NaT and be filtered before searchsorted without crashing.
+    df_trans = pd.DataFrame(
+        {
+            "time": [
+                "2021-03-12 09:30:00",
+                "2021-03-14 02:30:00",
+                "2021-11-07 01:30:00",
+            ],
+            "open": [100.0, 999.0, 999.0],
+            "high": [101.0, 999.0, 999.0],
+            "low": [99.0, 999.0, 999.0],
+            "close": [100.5, 999.0, 999.0],
+            "volume": [50.0, 50.0, 50.0],
+            "tic": ["AAPL", "AAPL", "AAPL"],
+        }
+    )
+    out_trans = Alpaca._align_and_fill_panel(
+        df_trans, ["AAPL"], grid, log_missing=False
+    )
+    assert np.allclose(out_trans["close"].to_numpy(), [100.5, 100.5, 100.5, 100.5])
+
+    # 3. Missing NaT/NaN keys in input df raise ValueError explicitly
+    df_nat = df_offsets.copy()
+    df_nat.loc[0, "time"] = pd.NaT
+    with pytest.raises(ValueError, match="time"):
+        Alpaca._align_and_fill_panel(df_nat, ["AAPL"], grid, log_missing=False)
+
+    df_nan_tic = df_offsets.copy()
+    df_nan_tic.loc[0, "tic"] = np.nan
+    with pytest.raises(ValueError, match="tic"):
+        Alpaca._align_and_fill_panel(df_nan_tic, ["AAPL"], grid, log_missing=False)
+
+
+def test_download_data_custom_dates_to_clean_data(tmp_path, monkeypatch):
+    # Initialize with old default dates, then call download_data with custom dates
+    proc = _make_offline_alpaca(start="2020-01-02", end="2020-01-03")
+    monkeypatch.setattr(proc, "save_data", lambda path: None)
+
+    idx = pd.DatetimeIndex(
+        [pd.Timestamp("2021-01-04 09:30:00", tz="America/New_York")], name="timestamp"
+    )
+    sample_bar = pd.DataFrame(
+        {
+            "open": [100.0],
+            "high": [101.0],
+            "low": [99.0],
+            "close": [100.5],
+            "volume": [10.0],
+        },
+        index=idx,
+    )
+    seen_starts = []
+
+    def fake_get_bars(tic, time_interval, start, end, limit):
+        seen_starts.append(start[:10])
+        return types.SimpleNamespace(df=sample_bar.copy())
+
+    proc.api = types.SimpleNamespace(get_bars=fake_get_bars)
+
+    proc.download_data(
+        ["AAPL"],
+        "2021-01-04",
+        "2021-01-04",
+        "1Min",
+        save_path=str(tmp_path / "custom.csv"),
+    )
+    assert set(seen_starts) == {"2021-01-04"}
+
+    proc.clean_data()
+    # Must clean only the 1 trading day from download_data (390 rows), not 2020-01-02..2020-01-03
+    assert len(proc.dataframe) == 390
+    assert proc.dataframe["time"].iloc[0] == pd.Timestamp(
+        "2021-01-04 09:30:00", tz="America/New_York"
+    )
