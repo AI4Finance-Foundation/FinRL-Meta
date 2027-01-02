@@ -146,7 +146,7 @@ def compute_efficient_frontier(
     mid = ~(small | large)
 
     if np.any(small):
-        fot[small] = (1.0 / T) * (1.0 - (kt[small] ** 2) / 24.0)
+        fot[small] = 1.0 / T
     if np.any(mid):
         kt_m = kt[mid]
         a_m = a[mid]
@@ -157,17 +157,23 @@ def compute_efficient_frontier(
         kt_l = kt[large]
         a_l = a[large]
         e2a = np.exp(-2.0 * a_l)
-        e2kt = np.exp(-2.0 * kt_l)
         coth_a = (1.0 + e2a) / (1.0 - e2a)
-        tanh_half = (1.0 - e2kt) / (1.0 + e2kt)
-        ratio_sinh = 2.0 * np.exp(kt_l - 2.0 * a_l) / ((1.0 - e2a) ** 2)
+        tanh_half = np.tanh(0.5 * kt_l)
+        ratio_sinh = (
+            2.0
+            * np.exp((1.0 - 2.0 * N) * kt_l)
+            * (-np.expm1(-2.0 * kt_l))
+            / ((1.0 - e2a) ** 2)
+        )
         fot[large] = (tanh_half / tau) * (coth_a + N * ratio_sinh)
 
     E = ft_E + tt_E * fot
 
     st = np.empty_like(a)
     if np.any(small):
-        st[small] = tau * ((N**2 - 1.0) / (3.0 * N))
+        s2 = (N - 1.0) * (2.0 * N - 1.0) / (6.0 * N)
+        s4 = s2 * (3.0 * N * N - 3.0 * N - 1.0) / (5.0 * N * N)
+        st[small] = 2.0 * tau * (s2 + (a[small] ** 2 / 3.0) * (s4 - s2))
     v_small = (~small) & (~large)
     if np.any(v_small):
         a_s = a[v_small]
@@ -218,6 +224,10 @@ def compute_ac_trade_list(
     )
     kt = float(kt_arr)
     a = float(a_arr)
+    if not math.isfinite(kt):
+        out = np.zeros(N, dtype=np.float64)
+        out[0] = X
+        return out
     if a < 1e-7:
         return np.full(N, X / N, dtype=np.float64)
 

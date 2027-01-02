@@ -111,6 +111,139 @@ def test_compute_ac_trade_list_matches_env_and_overflow_safe():
     assert np.all(np.isfinite(t_hi))
     assert t_hi.sum() == pytest.approx(sca.TOTAL_SHARES1, rel=1e-11)
 
+    # Non-finite kt (extreme tr_risk) liquidates all shares on step 0 without NaN
+    t_inf = compute_ac_trade_list(lq_time=60, nm_trades=60, tr_risk=float("inf"))
+    expected_inf = np.zeros(60, dtype=np.float64)
+    expected_inf[0] = sca.TOTAL_SHARES1
+    np.testing.assert_array_equal(t_inf, expected_inf)
+
+
+def test_efficient_frontier_boundary_continuity_twap_and_large_a_exactness():
+    # 1. Exact TWAP variance at N=60, tr_risk=0.0 and continuity across a = 1e-4
+    N = 60
+    T = 60.0
+    tau = T / N
+    X = 1.0
+    sigma2 = 2.5e-6
+    v_twap_exact = sigma2 * tau * sum(((N - j) / N * X) ** 2 for j in range(1, N))
+    e_twap_exact = 2.5e-7 / tau * (X**2 / N)
+
+    lams_small = np.array([0.0, 5.6e-17], dtype=np.float64)
+    E_s, V_s, _ = compute_efficient_frontier(
+        lq_time=60,
+        nm_trades=60,
+        lambdas=lams_small,
+        total_shares=X,
+        single_step_var=sigma2,
+        eta=2.5e-7,
+        gamma=0.0,
+        epsilon=0.0,
+    )
+    assert E_s[0] == pytest.approx(e_twap_exact, rel=1e-12)
+    assert V_s[0] == pytest.approx(v_twap_exact, rel=1e-12)
+    # Monotonicity across a = 1e-4 boundary: V strictly decreases, E non-decreases
+    assert V_s[1] <= V_s[0]
+    assert E_s[1] >= E_s[0] - 1e-15
+
+    # Check continuity right across a = 1e-4 and a = 300 for N=60 and N=1000
+    for n_trades in (60, 1000):
+        eta_val = 2.5e-7
+
+        # Choose tr_risk values placing a just below/above 1e-4 and 300
+        def lam_for_a(a_target):
+            kt_target = a_target / n_trades
+            k_hat = 2.0 * np.sinh(0.5 * kt_target) / (T / n_trades)
+            return float(k_hat**2 * eta_val / sigma2)
+
+        lams_boundary = np.array(
+            [
+                lam_for_a(0.0),
+                lam_for_a(0.999999e-4),
+                lam_for_a(1.000001e-4),
+                lam_for_a(299.999999),
+                lam_for_a(300.000001),
+            ],
+            dtype=np.float64,
+        )
+        E_b, V_b, U_b = compute_efficient_frontier(
+            lq_time=n_trades,
+            nm_trades=n_trades,
+            lambdas=lams_boundary,
+            total_shares=1.0,
+            single_step_var=sigma2,
+            eta=eta_val,
+            gamma=0.0,
+            epsilon=0.0,
+        )
+        assert np.all(np.isfinite(E_b))
+        assert np.all(np.isfinite(V_b))
+        assert np.all(np.isfinite(U_b))
+        assert np.all(np.diff(E_b) >= -1e-12)
+        assert np.all(np.diff(V_b) <= 1e-12)
+        assert abs(E_b[2] - E_b[1]) / E_b[1] < 1e-9
+        assert abs(V_b[2] - V_b[1]) / V_b[1] < 1e-6
+        assert abs(E_b[4] - E_b[3]) / E_b[3] < 1e-6
+        assert abs(V_b[4] - V_b[3]) / max(V_b[3], 1e-30) < 1e-5
+
+    # 2. Direct exactness check for large-a regime: T=60, N=1000, a=301
+    T_hi, N_hi, a_hi = 60.0, 1000, 301.0
+    eta_hi, sigma2_hi = 1.0, 1.0
+    kt_hi = a_hi / N_hi
+    lam_hi = (2.0 * np.sinh(0.5 * kt_hi) / (T_hi / N_hi)) ** 2 * eta_hi / sigma2_hi
+    E_hi, V_hi, _ = compute_efficient_frontier(
+        lq_time=T_hi,
+        nm_trades=N_hi,
+        lambdas=np.array([lam_hi]),
+        total_shares=1.0,
+        single_step_var=sigma2_hi,
+        eta=eta_hi,
+        gamma=0.0,
+        epsilon=0.0,
+    )
+    # Exact formula using float64-safe log-space / direct evaluation at a=301
+    from decimal import Decimal, getcontext
+
+    getcontext().prec = 80
+    d_kt = Decimal(str(kt_hi))
+    d_a = Decimal(str(a_hi))
+    d_tau = Decimal(str(T_hi / N_hi))
+    d_N = Decimal(N_hi)
+    d_sinh_a = (d_a.exp() - (-d_a).exp()) / Decimal(2)
+    d_half = d_kt / Decimal(2)
+    d_tanh_half = (d_half.exp() - (-d_half).exp()) / (d_half.exp() + (-d_half).exp())
+    d_coth_a = d_sinh_a / ((d_a.exp() + (-d_a).exp()) / Decimal(2))
+    d_fot = (d_tanh_half / d_tau) * (
+        d_coth_a
+        + d_N * (d_kt.exp() - (-d_kt).exp()) / (Decimal(2) * d_sinh_a * d_sinh_a)
+    )
+    e2a = np.exp(-2.0 * a_hi)
+    ev = np.exp(-2.0 * kt_hi)
+    st_exact = float(
+        2.0
+        * (T_hi / N_hi)
+        * (
+            (1.0 + e2a) * (ev - e2a)
+            + 2.0 * (N_hi - 1.0) * e2a * (-np.expm1(-2.0 * kt_hi))
+        )
+        / ((1.0 - e2a) ** 2 * (-np.expm1(-2.0 * kt_hi)))
+    )
+    assert E_hi[0] == pytest.approx(float(d_fot), rel=1e-12)
+    assert V_hi[0] == pytest.approx(0.5 * sigma2_hi * st_exact, rel=1e-12)
+
+    # 3. Monotonicity across small-a regime for N=1 (where E[0] == E[1] == 1/T, never decreasing)
+    E_n1, V_n1, _ = compute_efficient_frontier(
+        lq_time=1,
+        nm_trades=1,
+        lambdas=np.array([0.0, 1e-18, 1e-16]),
+        total_shares=1.0,
+        single_step_var=1.0,
+        eta=1.0,
+        gamma=0.0,
+        epsilon=0.0,
+    )
+    np.testing.assert_allclose(E_n1, np.ones(3), rtol=1e-14, atol=1e-15)
+    np.testing.assert_array_equal(V_n1, np.zeros(3))
+
 
 def test_get_crfs_and_round_trade_list_edge_cases():
     lbl, xcrf, ycrf, scrf = get_crfs(1e-6)
