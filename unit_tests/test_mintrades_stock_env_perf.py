@@ -355,17 +355,22 @@ def test_nullable_dtypes_na_index_and_float32_action_precision():
         print_verbosity=0,
     )
     env.reset()
-    # float32(0.29) * 100 == 29.0 in float32 (even when another entry is non-finite)
+    # float32(0.29) * 100 == 29.0 in float32 (even when another entry is non-finite);
+    # buys 29 shares of STK0 while leaving STK1 at 0 shares.
     env.step(np.array([0.29, np.nan], dtype=np.float32))
     assert env.actions_memory[-1][0] == 29
     assert env.actions_memory[-1][1] == 0
-    # Sell STK1 back to 0 shares before the pd.NA day so STK1 is unheld on day 2
-    env.step(np.array([0.0, -0.29], dtype=np.float32))
-    assert env.state[4] == 0.0
+    assert env.state[3] == pytest.approx(29.0)
+    assert env.state[4] == pytest.approx(0.0)
 
-    # Step across the pd.NA close day (day 2) while STK1 has 0 shares:
-    # step 1 lands on day 2 (non-terminal, appends day-2 asset & computes reward),
-    # step 2 is terminal on day 2; asset_memory and rewards must remain strictly finite.
+    # Step across the pd.NA close day (day 1: STK1 is pd.NA with 0 shares) and
+    # through the following day + terminal step: asset_memory and rewards must
+    # remain strictly finite (no NaN poisoning from unheld pd.NA close).
+    _, r1, term1, _, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
+    assert not term1
+    assert np.isnan(env.state[2])  # landed on day 1 where STK1 close is pd.NA
+    assert np.isfinite(env.asset_memory[-1])
+    assert np.isfinite(r1)
     _, r2, term2, _, _ = env.step(np.array([0.0, 0.0], dtype=np.float32))
     assert not term2
     assert np.isfinite(env.asset_memory[-1])
