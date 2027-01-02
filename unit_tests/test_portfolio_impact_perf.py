@@ -383,22 +383,14 @@ def test_fit_buys_to_cash_zero_guess_and_non_inverted_bound():
 
     # Case B: non-inverted bound — buy_shares=[1, 0], s_guess=0.48 -> must find [1, 0]
     one_share = np.array([1, 0], dtype=np.int64)
-    one_full_costs, _ = model.preview_trades_batch(
-        one_share.astype(np.float64),
-        b_prices_hi,
-        b_vols,
-        b_vols_arr,
-        symbol_indices=sym_idx,
-    )
-    one_full_outlay = float(np.dot(one_share, b_prices_hi) + one_full_costs.sum())
     exec_b, _ = env._fit_buys_to_cash(
         one_share,
         b_prices_hi,
         b_vols,
         b_vols_arr,
         sym_idx,
-        0.48 * one_full_outlay,
-        one_full_outlay,
+        avail,
+        full_outlay_hi,
     )
     np.testing.assert_array_equal(exec_b, np.array([1, 0], dtype=np.int64))
 
