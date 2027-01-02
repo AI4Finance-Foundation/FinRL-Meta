@@ -146,13 +146,12 @@ class PortfolioOptimizationEnv(gym.Env):
         # preprocess data
         self._preprocess_data(order_df, normalize_df)
 
-        # dims and spaces
-        self._tic_list = self._df[self._tic_column].unique()
+        # pre-index sorted times, tickers, contiguous 3D NumPy panel, and price variations
+        self._build_panel_index()
         self._stock_dim = len(self._tic_list)
         action_space = 1 + self._stock_dim
 
-        # sort datetimes and define episode length
-        self._sorted_times = sorted(set(self._df[time_column]))
+        # define episode length
         self.episode_length = len(self._sorted_times) - time_window + 1
 
         # define action space
@@ -184,6 +183,7 @@ class PortfolioOptimizationEnv(gym.Env):
         self._reset_memory()
 
         self._portfolio_value = self._initial_amount
+        self._reward = 0.0
         self._terminal = False
 
     def step(self, actions):
@@ -382,11 +382,153 @@ class PortfolioOptimizationEnv(gym.Env):
             self._time_index
         )
         self._portfolio_value = self._initial_amount
+        self._reward = 0.0
         self._terminal = False
 
         if self._new_gym_api:
             return self._state, self._info
         return self._state
+
+    def _build_panel_index(self):
+        """Builds pre-indexed contiguous NumPy panels and O(1) time-slice offsets.
+
+        For rectangular (T x N) panels, stores a C-contiguous (T, F, N) float32
+        array and a (T, N + 1) float32 price-variation matrix so each simulation
+        step slices state and price variations in O(N * W * F) without scanning
+        the full DataFrame or performing quadratic np.append copies. Falls back
+        to per-ticker binary-searchable arrays for irregular panels with missing
+        or duplicate (time, tic) entries.
+        """
+        time_col = self._time_column
+        tic_col = self._tic_column
+        features = self._features
+        n_feats = len(features)
+
+        time_codes, sorted_times = pd.factorize(self._df[time_col], sort=True)
+        tic_codes, tic_list = pd.factorize(self._df[tic_col], sort=False)
+        self._sorted_times = sorted_times
+        self._tic_list = tic_list
+
+        n_times = len(sorted_times)
+        n_tics = len(tic_list)
+        n_rows = len(self._df)
+
+        # Build O(1) time-sorted DataFrame slice table for info["data"] / self._data
+        if n_rows == 0 or n_times == 0:
+            self._time_df = self._df[[time_col, tic_col] + features].reset_index(
+                drop=True
+            )
+            self._time_offsets = np.zeros(n_times + 1, dtype=np.int64)
+        elif np.all(time_codes[1:] >= time_codes[:-1]):
+            counts = np.bincount(time_codes, minlength=n_times)
+            self._time_offsets = np.empty(n_times + 1, dtype=np.int64)
+            self._time_offsets[0] = 0
+            np.cumsum(counts, out=self._time_offsets[1:])
+            self._time_df = self._df[[time_col, tic_col] + features].reset_index(
+                drop=True
+            )
+        else:
+            time_order = np.argsort(time_codes, kind="mergesort")
+            counts = np.bincount(time_codes, minlength=n_times)
+            self._time_offsets = np.empty(n_times + 1, dtype=np.int64)
+            self._time_offsets[0] = 0
+            np.cumsum(counts, out=self._time_offsets[1:])
+            self._time_df = self._df.iloc[time_order][
+                [time_col, tic_col] + features
+            ].reset_index(drop=True)
+
+        # Detect unique rectangular (T x N) layout
+        is_rectangular = False
+        if n_times > 0 and n_tics > 0 and n_rows == n_times * n_tics:
+            expected_t = np.repeat(np.arange(n_times, dtype=np.intp), n_tics)
+            expected_n = np.tile(np.arange(n_tics, dtype=np.intp), n_times)
+            if np.array_equal(time_codes, expected_t) and np.array_equal(
+                tic_codes, expected_n
+            ):
+                is_rectangular = True
+            else:
+                flat_keys = time_codes.astype(np.int64) * n_tics + tic_codes.astype(
+                    np.int64
+                )
+                sorted_keys = np.sort(flat_keys)
+                is_rectangular = bool(np.all(sorted_keys[1:] != sorted_keys[:-1]))
+
+        self._is_rectangular = is_rectangular
+
+        pv_df = self._df_price_variation
+        pv_vals = pv_df[self._valuation_feature].to_numpy(dtype=np.float32, copy=False)
+        same_layout_as_pv = (
+            len(pv_df) == n_rows
+            and np.array_equal(
+                pv_df[time_col].to_numpy(), self._df[time_col].to_numpy()
+            )
+            and np.array_equal(pv_df[tic_col].to_numpy(), self._df[tic_col].to_numpy())
+        )
+        if same_layout_as_pv:
+            pv_time_codes = time_codes
+            pv_tic_codes = tic_codes
+        else:
+            pv_time_index = pd.Index(sorted_times)
+            pv_tic_index = pd.Index(tic_list)
+            pv_time_codes = pv_time_index.get_indexer(pv_df[time_col])
+            pv_tic_codes = pv_tic_index.get_indexer(pv_df[tic_col])
+
+        if is_rectangular:
+            feature_vals = self._df[features].to_numpy(dtype=np.float32, copy=False)
+            panel_tfn = np.empty((n_times, n_feats, n_tics), dtype=np.float32)
+            panel_tfn[time_codes, :, tic_codes] = feature_vals
+            self._panel_tfn = panel_tfn
+
+            pv_matrix = np.empty((n_times, n_tics + 1), dtype=np.float32)
+            pv_matrix[:, 0] = 1.0
+            if (
+                same_layout_as_pv
+                and np.array_equal(
+                    time_codes, np.repeat(np.arange(n_times, dtype=np.intp), n_tics)
+                )
+                and np.array_equal(
+                    tic_codes, np.tile(np.arange(n_tics, dtype=np.intp), n_times)
+                )
+            ):
+                pv_matrix[:, 1:] = pv_vals.reshape(n_times, n_tics)
+            else:
+                pv_matrix[pv_time_codes, 1 + pv_tic_codes] = pv_vals
+            self._price_variation_matrix = pv_matrix
+        else:
+            self._panel_tfn = None
+            self._price_variation_matrix = None
+
+            feature_vals = self._df[features].to_numpy(dtype=np.float32, copy=False)
+            tic_order = np.argsort(tic_codes, kind="mergesort")
+            sorted_tics = tic_codes[tic_order]
+            tic_counts = np.bincount(sorted_tics, minlength=n_tics)
+            tic_starts = np.empty(n_tics + 1, dtype=np.int64)
+            tic_starts[0] = 0
+            np.cumsum(tic_counts, out=tic_starts[1:])
+
+            ragged_times = []
+            ragged_features = []
+            for tic_idx in range(n_tics):
+                grp_rows = tic_order[tic_starts[tic_idx] : tic_starts[tic_idx + 1]]
+                grp_times = time_codes[grp_rows]
+                sub_order = np.argsort(grp_times, kind="mergesort")
+                ragged_times.append(grp_times[sub_order])
+                ragged_features.append(feature_vals[grp_rows[sub_order]])
+            self._ragged_times = ragged_times
+            self._ragged_features = ragged_features
+
+            valid_pv = (pv_time_codes >= 0) & (pv_tic_codes >= 0)
+            pv_by_time = {}
+            for t_idx, val in zip(pv_time_codes[valid_pv], pv_vals[valid_pv]):
+                t_int = int(t_idx)
+                if t_int not in pv_by_time:
+                    pv_by_time[t_int] = [val]
+                else:
+                    pv_by_time[t_int].append(val)
+            self._pv_by_time_idx = [
+                np.array([1.0] + pv_by_time.get(t_idx, []), dtype=np.float32)
+                for t_idx in range(n_times)
+            ]
 
     def _get_state_and_info_from_time_index(self, time_index):
         """Gets state and information given a time index. It also updates "data"
@@ -420,33 +562,37 @@ class PortfolioOptimizationEnv(gym.Env):
                 }
         """
         # returns state in form (channels, tics, timesteps)
+        start_index = time_index - (self._time_window - 1)
         end_time = self._sorted_times[time_index]
-        start_time = self._sorted_times[time_index - (self._time_window - 1)]
+        start_time = self._sorted_times[start_index]
 
-        # define data to be used in this time step
-        self._data = self._df[
-            (self._df[self._time_column] >= start_time)
-            & (self._df[self._time_column] <= end_time)
-        ][[self._time_column, self._tic_column] + self._features]
+        # O(1) contiguous slice for time window data
+        self._data = self._time_df.iloc[
+            self._time_offsets[start_index] : self._time_offsets[time_index + 1]
+        ]
 
-        # define price variation of this time_step
-        self._price_variation = self._df_price_variation[
-            self._df_price_variation[self._time_column] == end_time
-        ][self._valuation_feature].to_numpy()
-        self._price_variation = np.insert(self._price_variation, 0, 1)
+        if self._is_rectangular:
+            # O(1) price variation slice and O(F * N * W) contiguous panel transpose
+            self._price_variation = self._price_variation_matrix[time_index]
+            state = np.ascontiguousarray(
+                self._panel_tfn[start_index : time_index + 1].transpose(1, 2, 0)
+            )
+        else:
+            self._price_variation = self._pv_by_time_idx[time_index]
+            end_exclusive = time_index + 1
+            tic_slices = []
+            for tic_times, tic_features in zip(
+                self._ragged_times, self._ragged_features
+            ):
+                lo = int(np.searchsorted(tic_times, start_index, side="left"))
+                hi = int(np.searchsorted(tic_times, end_exclusive, side="left"))
+                tic_slices.append(tic_features[lo:hi].T)
+            state = np.stack(tic_slices, axis=1)
 
-        # define state to be returned
-        state = None
-        for tic in self._tic_list:
-            tic_data = self._data[self._data[self._tic_column] == tic]
-            tic_data = tic_data[self._features].to_numpy().T
-            tic_data = tic_data[..., np.newaxis]
-            state = tic_data if state is None else np.append(state, tic_data, axis=2)
-        state = state.transpose((0, 2, 1))
         info = {
             "tics": self._tic_list,
             "start_time": start_time,
-            "start_time_index": time_index - (self._time_window - 1),
+            "start_time_index": start_index,
             "end_time": end_time,
             "end_time_index": time_index,
             "data": self._data,
@@ -463,13 +609,15 @@ class PortfolioOptimizationEnv(gym.Env):
         return self._state
 
     def _softmax_normalization(self, actions):
-        """Normalizes the action vector using softmax function.
+        """Normalizes the action vector using numerically stable softmax function.
 
         Returns:
             Normalized action vector (portfolio vector).
         """
-        numerator = np.exp(actions)
-        denominator = np.sum(np.exp(actions))
+        actions = np.asarray(actions)
+        shifted = actions - np.max(actions)
+        numerator = np.exp(shifted)
+        denominator = np.sum(numerator)
         softmax_output = numerator / denominator
         return softmax_output
 
@@ -492,24 +640,50 @@ class PortfolioOptimizationEnv(gym.Env):
                 "by_COLUMN_NAME" (where COLUMN_NAME must be changed to a real column
                 name) and a custom function. If None no normalization is done.
         """
-        # order time dataframe by tic and time
+        # order time dataframe by tic and time without mutating caller's dataframe
         if order:
             self._df = self._df.sort_values(by=[self._tic_column, self._time_column])
+        else:
+            self._df = self._df.copy()
         # defining price variation after ordering dataframe
         self._df_price_variation = self._temporal_variation_df()
         # apply normalization
-        if normalize:
-            self._normalize_dataframe(normalize)
-        # transform str to datetime
-        self._df[self._time_column] = pd.to_datetime(self._df[self._time_column])
-        self._df_price_variation[self._time_column] = pd.to_datetime(
-            self._df_price_variation[self._time_column]
-        )
-        # transform numeric variables to float32 (compatibility with pytorch)
-        self._df[self._features] = self._df[self._features].astype("float32")
-        self._df_price_variation[self._features] = self._df_price_variation[
-            self._features
-        ].astype("float32")
+        if normalize == "by_previous_time":
+            print("Normalizing {} by previous time...".format(self._features))
+            self._df_price_variation[self._time_column] = pd.to_datetime(
+                self._df_price_variation[self._time_column]
+            )
+            self._df_price_variation[self._features] = self._df_price_variation[
+                self._features
+            ].astype("float32")
+            if (
+                self._valuation_feature in self._df_price_variation.columns
+                and self._valuation_feature not in self._features
+            ):
+                self._df_price_variation[self._valuation_feature] = (
+                    self._df_price_variation[self._valuation_feature].astype("float32")
+                )
+            self._df = self._df_price_variation.copy()
+        else:
+            if normalize:
+                self._normalize_dataframe(normalize)
+            # transform str to datetime
+            self._df[self._time_column] = pd.to_datetime(self._df[self._time_column])
+            self._df_price_variation[self._time_column] = pd.to_datetime(
+                self._df_price_variation[self._time_column]
+            )
+            # transform numeric variables to float32 (compatibility with pytorch)
+            self._df[self._features] = self._df[self._features].astype("float32")
+            self._df_price_variation[self._features] = self._df_price_variation[
+                self._features
+            ].astype("float32")
+            if (
+                self._valuation_feature in self._df_price_variation.columns
+                and self._valuation_feature not in self._features
+            ):
+                self._df_price_variation[self._valuation_feature] = (
+                    self._df_price_variation[self._valuation_feature].astype("float32")
+                )
 
     def _reset_memory(self):
         """Resets the environment's memory."""
@@ -591,23 +765,17 @@ class PortfolioOptimizationEnv(gym.Env):
         Returns:
             Temporal variation dataframe.
         """
-        df_temporal_variation = self._df.copy()
-        prev_columns = []
-        for column in self._features:
-            prev_column = "prev_{}".format(column)
-            prev_columns.append(prev_column)
-            df_temporal_variation[prev_column] = df_temporal_variation.groupby(
-                self._tic_column
-            )[column].shift(periods=periods)
-            df_temporal_variation[column] = (
-                df_temporal_variation[column] / df_temporal_variation[prev_column]
-            )
-        df_temporal_variation = (
-            df_temporal_variation.drop(columns=prev_columns)
-            .fillna(1)
-            .reset_index(drop=True)
+        shifted = self._df.groupby(self._tic_column, sort=False)[self._features].shift(
+            periods=periods
         )
-        return df_temporal_variation
+        df_temporal_variation = self._df.copy()
+        df_temporal_variation[self._features] = (
+            df_temporal_variation[self._features] / shifted
+        )
+        df_temporal_variation[self._features] = df_temporal_variation[
+            self._features
+        ].fillna(1)
+        return df_temporal_variation.reset_index(drop=True)
 
     def _seed(self, seed=None):
         """Seeds the sources of randomness of this environment to guarantee
