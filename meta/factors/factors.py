@@ -47,10 +47,11 @@ def _extract_clean_corr_matrix(df_, target):
         return [], None, None
 
     kept_cols = [col for col, keep in zip(float_cols, valid_cols) if keep]
+    x_valid = x_ro if np.all(valid_cols) else x_ro[:, valid_cols]
     if np.all(finite_x[:, valid_cols]) and np.all(np.isfinite(y_ro)):
-        return kept_cols, x_ro, y_ro
+        return kept_cols, x_valid, y_ro
 
-    x_sub = np.where(finite_x[:, valid_cols], x_ro[:, valid_cols], np.nan)
+    x_sub = np.where(finite_x[:, valid_cols], x_valid, np.nan)
     y_sub = np.where(np.isfinite(y_ro), y_ro, np.nan)
     valid_rows = (~np.isnan(y_sub)) & (~np.any(np.isnan(x_sub), axis=1))
     return kept_cols, x_sub[valid_rows], y_sub[valid_rows]
@@ -159,16 +160,18 @@ def series_sum(S, N):  # 对序列求N天累计和，返回序列    N=0对序�
 
 
 def ref(S, N=1):  # 对序列整体下移动N,返回序列(shift后会产生NAN)
+    if isinstance(S, pd.Series) and isinstance(
+        S.dtype, pd.api.extensions.ExtensionDtype
+    ):
+        return S.shift(N).values
     arr = np.asarray(S)
     n = len(arr)
     if n == 0:
         return np.empty(0, dtype=np.float64)
     if N == 0:
-        return (
-            arr.astype(np.float64, copy=True)
-            if arr.dtype.kind not in ("f", "i", "u")
-            else arr.copy()
-        )
+        return arr.copy()
+    if arr.dtype.kind not in ("f", "i", "u"):
+        return pd.Series(S).shift(N).values
     out = np.full(n, np.nan, dtype=np.float64)
     if N > 0:
         if N < n:
@@ -239,15 +242,19 @@ def atr(CLOSE, HIGH, LOW, N=20):  # 真实波动N日平均值
 def dma(S, A):  # 求S的动态移动平均，A作平滑因子,必须 0<A<1  (此为核心函数，非指标）
     s_arr = np.asarray(S, dtype=np.float64)
     n = len(s_arr)
-    if isinstance(A, (int, float, np.number)):
-        if n == 0:
-            return np.empty(0, dtype=np.float64)
-        return pd.Series(s_arr).ewm(alpha=float(A), adjust=False).mean().values
     if n == 0:
         return np.empty(0, dtype=np.float64)
+    if isinstance(A, (int, float, np.number)):
+        return pd.Series(s_arr).ewm(alpha=float(A), adjust=False).mean().values
     a_arr = np.array(A, dtype=np.float64, copy=True)
     a_arr[np.isnan(a_arr)] = 1.0
-    if len(a_arr) > 1 and np.all(a_arr == a_arr[0]):
+    if (
+        n > 1
+        and len(a_arr) >= n
+        and 0.0 < a_arr[0] <= 1.0
+        and np.all(a_arr[1:n] == a_arr[0])
+        and not np.isnan(s_arr).any()
+    ):
         return pd.Series(s_arr).ewm(alpha=float(a_arr[0]), adjust=False).mean().values
     y = np.empty(n, dtype=np.float64)
     y[0] = s_arr[0]

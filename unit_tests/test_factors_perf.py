@@ -175,6 +175,26 @@ def test_pearson_and_spearman_corr_equivalence_and_edge_cases():
     assert np.isnan(F.pearson_corr(df_const_target, "target").loc["a", 0])
     assert np.isnan(F.spearmanr_corr(df_const_target, "target").loc["a", 0])
 
+    # Dropped all-NaN / all-inf leading columns must not shift remaining finite columns
+    df_drop_leading = pd.DataFrame(
+        {
+            "all_nan": [np.nan, np.nan, np.nan, np.nan],
+            "all_inf": [np.inf, -np.inf, np.inf, -np.inf],
+            "f_perfect": [1.0, 2.0, 3.0, 4.0],
+            "f_zero": [1.0, -1.0, -1.0, 1.0],
+            "target": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    p_drop = F.pearson_corr(df_drop_leading, "target")
+    s_drop = F.spearmanr_corr(df_drop_leading, "target")
+    for res in (p_drop, s_drop):
+        assert "all_nan" not in res.index
+        assert "all_inf" not in res.index
+        assert set(res.index) == {"f_perfect", "f_zero", "target"}
+        assert np.isclose(res.loc["f_perfect", 0], 1.0)
+        assert np.isclose(res.loc["f_zero", 0], 0.0)
+        assert np.isclose(res.loc["target", 0], 1.0)
+
 
 @pytest.mark.parametrize(
     "n,window",
@@ -265,6 +285,45 @@ def test_ref_series_sum_dma_and_indicators():
     np.testing.assert_allclose(F.dma(close, a_var), y_ref, rtol=1e-12, atol=1e-12)
     assert len(F.dma(np.array([]), 0.2)) == 0
     assert len(F.dma(np.array([]), np.array([]))) == 0
+
+    # dma constant-array edge cases: alpha outside (0, 1] and NaN propagation in S
+    s_small = np.array([1.0, 2.0, 3.0, 4.0])
+    for alpha_val in (0.0, -0.5, 2.0):
+        a_oob = np.full(len(s_small), alpha_val)
+        y_exp = np.empty_like(s_small)
+        y_exp[0] = s_small[0]
+        for i in range(1, len(s_small)):
+            y_exp[i] = alpha_val * s_small[i] + (1.0 - alpha_val) * y_exp[i - 1]
+        np.testing.assert_allclose(F.dma(s_small, a_oob), y_exp, rtol=1e-12, atol=1e-12)
+
+    s_with_nan = np.array([1.0, np.nan, 3.0, 4.0])
+    got_nan_half = F.dma(s_with_nan, np.full(4, 0.5))
+    got_nan_all = F.dma(s_with_nan, np.full(4, np.nan))
+    assert np.isclose(got_nan_half[0], 1.0)
+    assert np.all(np.isnan(got_nan_half[1:]))
+    assert np.isclose(got_nan_all[0], 1.0)
+    assert np.all(np.isnan(got_nan_all[1:]))
+
+    # ref with pandas nullable ExtensionDtype (pd.NA), bool, and object sequences
+    s_f64_na = pd.Series([1.0, pd.NA, 3.0, 4.0], dtype="Float64")
+    s_i64_na = pd.Series([10, pd.NA, 30, 40], dtype="Int64")
+    for s_ext in (s_f64_na, s_i64_na):
+        for shift in (-1, 0, 1, 5):
+            got_ext = F.ref(s_ext, shift)
+            exp_ext = s_ext.shift(shift).values
+            assert len(got_ext) == len(exp_ext)
+            for g_v, e_v in zip(got_ext, exp_ext):
+                if pd.isna(e_v):
+                    assert pd.isna(g_v)
+                else:
+                    assert g_v == e_v
+
+    s_bool = pd.Series([True, False, True])
+    assert F.ref(s_bool, 0).dtype == np.bool_
+    assert list(F.ref(["a", "b", "c"], 1)) == [np.nan, "a", "b"] or (
+        pd.isna(F.ref(["a", "b", "c"], 1)[0])
+        and list(F.ref(["a", "b", "c"], 1)[1:]) == ["a", "b"]
+    )
 
     # MomentumFactors CCI (uses avedev) matches exact pandas rolling apply
     mom = F.MomentumFactors()
